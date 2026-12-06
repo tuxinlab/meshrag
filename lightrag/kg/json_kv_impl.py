@@ -295,8 +295,22 @@ class JsonKVStorage(BaseKVStorage):
         return migrated_data
 
     async def finalize(self):
-        """Finalize storage resources
-        Persistence cache data to disk before exiting
+        """Finalize storage resources.
+
+        Persists whatever is still only in memory, then gives up this
+        instance's hold on the shared namespace. The save must happen first:
+        the release clears the shared dict in place, so releasing without
+        flushing would drop records that had not reached disk yet (which is
+        exactly what a caller does when it creates a second instance on the
+        same working directory right after finalizing the first).
         """
-        if self.namespace.endswith("_cache"):
-            await self.index_done_callback()
+        # Persist unconditionally. Previously only *_cache namespaces were
+        # flushed here, so any other namespace relied on a prior
+        # index_done_callback having already run.
+        await self.index_done_callback()
+        # Give up this instance's hold on the shared namespace. Without it the
+        # shared dict stays resident after a knowledge base is evicted from the
+        # instance cache, so memory grows with every KB ever touched.
+        from .shared_storage import leave_namespace_init
+
+        await leave_namespace_init(self.namespace, workspace=self.workspace)

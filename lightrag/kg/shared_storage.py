@@ -83,6 +83,11 @@ _default_workspace: Optional[str] = None
 _shared_dicts: Optional[Dict[str, Any]] = None
 _init_flags: Optional[Dict[str, bool]] = None  # namespace -> initialized
 _update_flags: Optional[Dict[str, bool]] = None  # namespace -> updated
+# namespace -> number of live instances holding a load claim. A namespace is
+# released (flag popped, shared dict emptied in place) when this reaches zero,
+# so a knowledge base evicted from the instance cache does not leave its state
+# resident forever.
+_init_holders: Optional[Dict[str, int]] = None
 
 # locks for mutex access
 _internal_lock: Optional[LockType] = None
@@ -1203,6 +1208,7 @@ def initialize_share_data(workers: int = 1):
         _data_init_lock, \
         _shared_dicts, \
         _init_flags, \
+        _init_holders, \
         _initialized, \
         _update_flags, \
         _async_locks, \
@@ -1231,6 +1237,7 @@ def initialize_share_data(workers: int = 1):
         _shared_dicts = _manager.dict()
         _init_flags = _manager.dict()
         _update_flags = _manager.dict()
+        _init_holders = _manager.dict()
 
         _storage_keyed_lock = KeyedUnifiedLock()
 
@@ -1251,6 +1258,7 @@ def initialize_share_data(workers: int = 1):
         _shared_dicts = {}
         _init_flags = {}
         _update_flags = {}
+        _init_holders = {}
         _async_locks = None  # No need for async locks in single process mode
 
         _storage_keyed_lock = KeyedUnifiedLock()
@@ -1424,8 +1432,12 @@ async def try_initialize_namespace(
     """
     Returns True if the current worker(process) gets initialization permission for loading data later.
     The worker does not get the permission is prohibited to load data from files.
+
+    Each successful call also takes one hold on the namespace; the matching
+    :func:`leave_namespace_init` releases it. The hold count is what lets a
+    namespace be torn down when the last instance using it finalizes.
     """
-    global _init_flags, _manager
+    global _init_flags, _init_holders
 
     if _init_flags is None:
         raise ValueError("Try to create nanmespace before Shared-Data is initialized")
@@ -1433,6 +1445,9 @@ async def try_initialize_namespace(
     final_namespace = get_final_namespace(namespace, workspace)
 
     async with get_internal_lock():
+        holders = _init_holders
+        if holders is not None:
+            holders[final_namespace] = holders.get(final_namespace, 0) + 1
         if final_namespace not in _init_flags:
             _init_flags[final_namespace] = True
             direct_log(
@@ -1444,6 +1459,51 @@ async def try_initialize_namespace(
         )
 
     return False
+
+
+async def leave_namespace_init(namespace: str, workspace: str | None = None) -> bool:
+    """Give up one hold on ``(namespace, workspace)``; release it at zero.
+
+    The counterpart of a successful :func:`try_initialize_namespace`, called
+    from a storage's ``finalize()``. Releasing drops the load flag AND empties
+    the shared dict, and the two must go together: the flag says the namespace
+    carries a file's contents, so clearing one without the other leaves the
+    next instance either re-reading into rows that are already there or
+    trusting rows nobody loaded.
+
+    Emptied IN PLACE rather than dropped, because ``get_namespace_data`` caches
+    the dict object per process and documents it as stable; replacing it would
+    strand every cached reference on an orphan.
+
+    Returns True if this call released the namespace. Safe to call without a
+    hold and after the shared data is gone, so a teardown path may call it
+    unconditionally.
+    """
+    global _init_flags, _init_holders
+
+    if _init_flags is None or _init_holders is None:
+        return False
+
+    final_namespace = get_final_namespace(namespace, workspace)
+
+    async with get_internal_lock():
+        remaining = _init_holders.get(final_namespace, 0) - 1
+        if remaining > 0:
+            _init_holders[final_namespace] = remaining
+            return False
+        _init_holders.pop(final_namespace, None)
+        if _init_flags.pop(final_namespace, None) is None:
+            return False
+        if _shared_dicts is not None:
+            namespace_data = _shared_dicts.get(final_namespace)
+            if namespace_data is not None:
+                namespace_data.clear()
+
+    direct_log(
+        f"Process {os.getpid()} released the last hold on storage namespace: "
+        f"[{final_namespace}]"
+    )
+    return True
 
 
 async def get_namespace_data(
@@ -1604,6 +1664,7 @@ def finalize_share_data():
         _data_init_lock, \
         _shared_dicts, \
         _init_flags, \
+        _init_holders, \
         _initialized, \
         _update_flags, \
         _async_locks, \
@@ -1666,6 +1727,7 @@ def finalize_share_data():
     _is_multiprocess = None
     _shared_dicts = None
     _init_flags = None
+    _init_holders = None
     _internal_lock = None
     _data_init_lock = None
     _update_flags = None

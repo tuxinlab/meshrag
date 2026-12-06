@@ -412,6 +412,18 @@ class JsonDocStatusStorage(DocStatusStorage):
 
         return None
 
+    async def finalize(self):
+        """Persist pending changes, then release the shared namespace hold.
+
+        The flush has to happen before the release: the release clears the
+        shared dict in place, so a record still only in memory would be lost
+        for a second instance opened on the same working directory.
+        """
+        await self.index_done_callback()
+        from .shared_storage import leave_namespace_init
+
+        await leave_namespace_init(self.namespace, workspace=self.workspace)
+
     async def drop(self) -> dict[str, str]:
         """Drop all document status data from storage and clean up resources
 
