@@ -24,10 +24,19 @@ const ApiKeyAlert = ({ open: opened, onOpenChange: setOpened }: ApiKeyAlertProps
   const [tempApiKey, setTempApiKey] = useState<string>('')
   const message = useBackendState.use.message()
 
-  useEffect(() => {
+  // Mirror the stored key into the editable field when it changes or the dialog
+  // opens. Adjusted during render rather than in an effect: an effect would
+  // render the stale key first and then correct it, costing an extra render and
+  // briefly showing the previous value.
+  const [keySource, setKeySource] = useState({ apiKey, opened })
+  if (keySource.apiKey !== apiKey || keySource.opened !== opened) {
+    setKeySource({ apiKey, opened })
     setTempApiKey(apiKey || '')
-  }, [apiKey, opened])
+  }
 
+  // Open the dialog when the backend reports a credential problem. This stays
+  // an effect: it reacts to an external store value and calls the parent's
+  // setter, which must not happen during render.
   useEffect(() => {
     if (message) {
       if (message.includes(InvalidApiKeyError) || message.includes(RequireApiKeError)) {

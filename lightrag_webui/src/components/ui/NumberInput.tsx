@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronUp } from 'lucide-react'
-import { forwardRef, useCallback, useEffect, useState } from 'react'
+import { forwardRef, useCallback, useState } from 'react'
 import { NumericFormat, NumericFormatProps } from 'react-number-format'
 import Button from '@/components/ui/Button'
 import Input from '@/components/ui/Input'
@@ -54,11 +54,15 @@ const NumberInput = forwardRef<HTMLInputElement, NumberInputProps>(
       )
     }, [stepper, min])
 
-    useEffect(() => {
-      if (controlledValue !== undefined) {
-        setValue(controlledValue)
-      }
-    }, [controlledValue])
+    // Follow the controlled prop when the parent changes it. Adjusted during
+    // render rather than in an effect: an effect renders the previous number
+    // first, so a parent-driven change (e.g. resetting a form) would flash the
+    // old value for one frame.
+    const [syncedValue, setSyncedValue] = useState(controlledValue)
+    if (controlledValue !== undefined && syncedValue !== controlledValue) {
+      setSyncedValue(controlledValue)
+      setValue(controlledValue)
+    }
 
     const handleChange = (values: { value: string; floatValue: number | undefined }) => {
       const newValue = values.floatValue === undefined ? undefined : values.floatValue

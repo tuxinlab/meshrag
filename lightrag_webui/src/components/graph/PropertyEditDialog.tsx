@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   Dialog,
@@ -38,13 +38,18 @@ const PropertyEditDialog = ({
   const [value, setValue] = useState('')
   const [allowMerge, setAllowMerge] = useState(false)
 
-  // Initialize value when dialog opens
-  useEffect(() => {
-    if (isOpen) {
-      setValue(initialValue)
-      setAllowMerge(false)
-    }
-  }, [isOpen, initialValue])
+  // Seed the field when the dialog opens. Adjusted during render by comparing
+  // the previous props, not in an effect: an effect renders the empty value
+  // first and the real one on the next pass, which is a visible flash plus an
+  // extra render on every open.
+  const [seed, setSeed] = useState({ isOpen, initialValue })
+  if (isOpen && (seed.isOpen !== isOpen || seed.initialValue !== initialValue)) {
+    setSeed({ isOpen, initialValue })
+    setValue(initialValue)
+    setAllowMerge(false)
+  } else if (seed.isOpen !== isOpen) {
+    setSeed({ isOpen, initialValue })
+  }
 
   // Get translated property name
   const getPropertyNameTranslation = (name: string) => {

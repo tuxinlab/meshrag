@@ -479,6 +479,10 @@ const useLightrangeGraph = () => {
   // Handle node expansion
   useEffect(() => {
     const handleNodeExpand = async (nodeId: string | null) => {
+      // expands the graph in place (push into rawGraph.nodes) rather than
+      // rebuilding it, so a large expansion does not copy the whole graph. The
+      // store is written through setRawGraph at the end of this handler.
+      // eslint-disable-next-line react-hooks/immutability
       if (!nodeId || !sigmaGraph || !rawGraph) return;
 
       try {
@@ -864,6 +868,9 @@ const useLightrangeGraph = () => {
   // Handle node pruning
   useEffect(() => {
     const handleNodePrune = (nodeId: string | null) => {
+      // prunes by mutating rawGraph's arrays in place, for the same
+      // copy-avoidance reason as expansion; the store is updated after.
+      // eslint-disable-next-line react-hooks/immutability
       if (!nodeId || !sigmaGraph || !rawGraph) return;
 
       try {

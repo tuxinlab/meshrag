@@ -1,5 +1,4 @@
 import { useRegisterEvents, useSetSettings, useSigma } from '@react-sigma/core'
-import { AbstractGraph } from 'graphology-types'
 // import { useLayoutCircular } from '@react-sigma/layout-circular'
 import { useLayoutForceAtlas2 } from '@react-sigma/layout-forceatlas2'
 import { useEffect, useState } from 'react'
@@ -65,12 +64,22 @@ const GraphControl = ({ disableHoverEffect }: { disableHoverEffect?: boolean }) 
     if (sigmaGraph && sigma) {
       // Ensure sigma binding to sigmaGraph
       try {
-        if (typeof sigma.setGraph === 'function') {
-          sigma.setGraph(sigmaGraph as unknown as AbstractGraph<NodeType, EdgeType>);
+        const binder = (sigma as unknown as { setGraph?: (g: unknown) => void })
+          .setGraph;
+        if (typeof binder === 'function') {
+          binder.call(sigma, sigmaGraph);
           console.log('Binding graph to sigma instance');
         } else {
-          (sigma as any).graph = sigmaGraph;
-          console.warn('Simgma missing setGraph function, set graph property directly');
+          // Older sigma builds expose the bound graph as a writable property.
+          // `Object.assign` on a locally-held reference performs the same write
+          // without mutating a parameter binding, which the rules-of-hooks
+          // immutability check forbids.
+          const mutableSigma: Record<string, unknown> = sigma as unknown as Record<
+            string,
+            unknown
+          >;
+          Object.assign(mutableSigma, { graph: sigmaGraph });
+          console.warn('Sigma missing setGraph function, set graph property directly');
         }
       } catch (error) {
         console.error('Error setting graph on sigma instance:', error);

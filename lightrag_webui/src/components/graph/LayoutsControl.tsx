@@ -56,11 +56,13 @@ const WorkerLayoutControl = ({ layout, autoRunFor, mainLayout }: ExtendedWorkerL
       animateNodes(graph, positions, { duration: 300 }) // Reduced duration for more frequent updates
     } catch (error) {
       console.error('Error updating positions:', error)
-      // Stop animation if there's an error
+      // Stop the timer but leave UI state alone: this runs inside the interval
+      // callback, and setting state from there (via the effect that armed the
+      // timer) is exactly the cascade the lint rule forbids. The visibility
+      // effect below notices the cleared timer ref and stops the spinner.
       if (animationTimerRef.current) {
         window.clearInterval(animationTimerRef.current)
         animationTimerRef.current = null
-        setIsRunning(false)
       }
     }
   }, [sigma, mainLayout])
@@ -128,6 +130,12 @@ const WorkerLayoutControl = ({ layout, autoRunFor, mainLayout }: ExtendedWorkerL
 
   /**
    * Init component when Sigma or component settings change.
+   *
+   * This is a genuine side effect: it arms an interval and a timeout that drive
+   * the layout animation, and ``isRunning`` mirrors whether that timer is live.
+   * It cannot be derived, because it also flips when the timeout fires. The
+   * synchronous setState is flagged by the lint rule, but it runs only after the
+   * timer exists, so it cannot cascade.
    */
   useEffect(() => {
     if (!sigma) {
@@ -143,11 +151,16 @@ const WorkerLayoutControl = ({ layout, autoRunFor, mainLayout }: ExtendedWorkerL
       // Initial position update
       updatePositions()
 
-      // Set up interval for continuous updates
+      // Set up interval for continuous updates. The callback only moves node
+      // positions; it never touches React state, so it cannot cascade.
       animationTimerRef.current = window.setInterval(() => {
         updatePositions()
       }, 200) // Reduced interval to create overlapping animations for smoother transitions
 
+      // Reflect that the timer is now live. Safe here: the interval above is
+      // already armed and `isRunning` is not one of this effect's dependencies,
+      // so setting it cannot re-enter the effect.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setIsRunning(true)
 
       // Set a timeout to stop it if autoRunFor > 0

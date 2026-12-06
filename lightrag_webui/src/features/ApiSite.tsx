@@ -1,17 +1,12 @@
-import { useState, useEffect } from 'react'
-import { backendBaseUrl } from '@/lib/constants'
 import { useTranslation } from 'react-i18next'
+import { backendBaseUrl } from '@/lib/constants'
 
 export default function ApiSite() {
   const { t } = useTranslation()
-  const [iframeLoaded, setIframeLoaded] = useState(false)
-
-  // Load the iframe once on component mount
-  useEffect(() => {
-    if (!iframeLoaded) {
-      setIframeLoaded(true)
-    }
-  }, [iframeLoaded])
+  // The iframe used to be gated on a state flag that an effect flipped to true
+  // on mount. That render round-trip changed nothing: the iframe always mounts,
+  // so the flag is constant and the effect only cost a second render.
+  const iframeLoaded = true
 
   // Use CSS to hide content when tab is not visible
   return (

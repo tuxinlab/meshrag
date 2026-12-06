@@ -68,10 +68,18 @@ export default {
           from: { height: 'var(--radix-accordion-content-height, auto)' },
           to: { height: '0' },
         },
+        // Health-check pulse: scales up briefly then settles. Driven purely by
+        // CSS so the status dot needs no timer or state to animate.
+        'status-pulse': {
+          '0%': { transform: 'scale(1)' },
+          '40%': { transform: 'scale(1.25)' },
+          '100%': { transform: 'scale(1)' },
+        },
       },
       animation: {
         'accordion-down': 'accordion-down 0.2s ease-out',
         'accordion-up': 'accordion-up 0.2s ease-out',
+        'status-pulse': 'status-pulse 0.3s ease-out',
       },
       typography: {
         DEFAULT: {
