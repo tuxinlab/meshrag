@@ -3734,6 +3734,52 @@ async def _get_vector_context(
     return valid_chunks
 
 
+def _kg_keyword_fallback(mode: str, ll_keywords: str, hl_keywords: str) -> str | None:
+    """Which cross-level fallback a KG search needs, if any.
+
+    Returns ``"entities_by_high_level_keywords"``,
+    ``"relationships_by_low_level_keywords"`` or ``None``.
+    """
+    if mode in ("local", "hybrid", "mix") and not ll_keywords and hl_keywords:
+        return "entities_by_high_level_keywords"
+    if mode == "global" and not hl_keywords and ll_keywords:
+        return "relationships_by_low_level_keywords"
+    return None
+
+
+def _resolve_kg_search_queries(
+    mode: str, ll_keywords: str, hl_keywords: str
+) -> tuple[str, str]:
+    """Return ``(entity_query, relation_query)``; "" skips that store.
+
+    ``local`` owns the entity store, ``global`` the relationship store, and
+    ``hybrid`` / ``mix`` both. Low-level keywords normally drive the entity
+    search and high-level keywords the relationship search.
+
+    When keyword extraction leaves a mode's own list empty, the other list
+    stands in for it on the SAME store, so a mode never falls through to a
+    store it does not own.
+    """
+    entity_query = ll_keywords if mode in ("local", "hybrid", "mix") else ""
+    relation_query = hl_keywords if mode in ("global", "hybrid", "mix") else ""
+
+    fallback = _kg_keyword_fallback(mode, ll_keywords, hl_keywords)
+    if fallback == "entities_by_high_level_keywords":
+        entity_query = hl_keywords
+        logger.warning(
+            "low_level_keywords is empty: querying entities with "
+            "high_level_keywords instead (mode=%s)",
+            mode,
+        )
+    elif fallback == "relationships_by_low_level_keywords":
+        relation_query = ll_keywords
+        logger.warning(
+            "high_level_keywords is empty: querying relationships with "
+            "low_level_keywords instead (mode=global)"
+        )
+    return entity_query, relation_query
+
+
 async def _perform_kg_search(
     query: str,
     ll_keywords: str,
@@ -3779,8 +3825,21 @@ async def _perform_kg_search(
     hl_embedding = None
 
     mode = query_param.mode
-    need_ll = mode in ("local", "hybrid", "mix") and bool(ll_keywords)
-    need_hl = mode in ("global", "hybrid", "mix") and bool(hl_keywords)
+
+    # Resolve where each keyword list is searched before the branches below, so
+    # an empty list cannot silently change which store a mode queries. Weaker
+    # models routinely return only high_level_keywords, which used to make
+    # ``local`` fall into the hybrid branch and run a relationship search — i.e.
+    # a silent global query — while ``hybrid``/``mix`` never queried entities.
+    entity_query, relation_query = _resolve_kg_search_queries(
+        mode, ll_keywords, hl_keywords
+    )
+    need_ll = bool(entity_query)
+    need_hl = bool(relation_query)
+    if entity_query != ll_keywords and entity_query:
+        ll_keywords = entity_query
+    if relation_query != hl_keywords and relation_query:
+        hl_keywords = relation_query
 
     if actual_embedding_func:
         texts_to_embed: list[str] = []
@@ -3818,27 +3877,11 @@ async def _perform_kg_search(
             except Exception as e:
                 logger.warning(f"Failed to batch pre-compute embeddings: {e}")
 
-    # Handle local and global modes
-    if query_param.mode == "local" and len(ll_keywords) > 0:
-        local_entities, local_relations = await _get_node_data(
-            ll_keywords,
-            knowledge_graph_inst,
-            entities_vdb,
-            query_param,
-            query_embedding=ll_embedding,
-        )
-
-    elif query_param.mode == "global" and len(hl_keywords) > 0:
-        global_relations, global_entities = await _get_edge_data(
-            hl_keywords,
-            knowledge_graph_inst,
-            relationships_vdb,
-            query_param,
-            query_embedding=hl_embedding,
-        )
-
-    else:  # hybrid or mix mode
-        if len(ll_keywords) > 0:
+    # Handle each mode by the store it OWNS, not by which keyword list happened
+    # to be non-empty. Branching on list length is what made local-with-no-LL
+    # fall into the hybrid branch and silently become a global query.
+    if mode == "local":
+        if need_ll:
             local_entities, local_relations = await _get_node_data(
                 ll_keywords,
                 knowledge_graph_inst,
@@ -3846,7 +3889,27 @@ async def _perform_kg_search(
                 query_param,
                 query_embedding=ll_embedding,
             )
-        if len(hl_keywords) > 0:
+
+    elif mode == "global":
+        if need_hl:
+            global_relations, global_entities = await _get_edge_data(
+                hl_keywords,
+                knowledge_graph_inst,
+                relationships_vdb,
+                query_param,
+                query_embedding=hl_embedding,
+            )
+
+    else:  # hybrid or mix mode
+        if need_ll:
+            local_entities, local_relations = await _get_node_data(
+                ll_keywords,
+                knowledge_graph_inst,
+                entities_vdb,
+                query_param,
+                query_embedding=ll_embedding,
+            )
+        if need_hl:
             global_relations, global_entities = await _get_edge_data(
                 hl_keywords,
                 knowledge_graph_inst,

@@ -9,6 +9,7 @@ import time
 import warnings
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
@@ -117,6 +118,14 @@ from lightrag.utils import (
     normalize_source_ids_limit_method,
 )
 from lightrag.types import KnowledgeGraph
+from lightrag.llm_roles import (  # noqa: F401 - mixin base + role types
+    ROLES,
+    ROLE_NAMES,
+    RoleLLMConfig,
+    _RoleLLMState,
+    _RoleLLMMixin,
+    _role_max_async_seed,
+)
 from dotenv import load_dotenv
 
 # use the .env that is inside the current folder
@@ -220,7 +229,7 @@ def _filter_graph_by_file_path(graph: KnowledgeGraph, file_path: str) -> Knowled
 
 @final
 @dataclass
-class LightRAG:
+class LightRAG(_RoleLLMMixin):
     """LightRAG: Simple and Fast Retrieval-Augmented Generation."""
 
     # Directory
@@ -401,6 +410,22 @@ class LightRAG:
 
     Only applies when ``chunking_func`` is left at its default; a custom
     chunking function always wins.
+    """
+
+    role_llm_configs: Any = field(default=None)
+    """Per-role LLM overrides: ``{role_name: RoleLLMConfig | dict}``.
+
+    Roles are ``extract``, ``keyword``, ``query`` and ``vlm``. An entry may set
+    ``func``, ``kwargs``, ``max_async`` and ``timeout``; anything left unset
+    falls back to the base ``llm_model_func`` settings.
+
+    Each role runs behind its own priority queue so extraction cannot starve
+    queries. ``max_async`` defaults to 1 per role — four roles per instance
+    times up to 50 cached knowledge bases would otherwise multiply the
+    effective concurrency fourfold.
+
+    ``None`` (the default) keeps every role on the base function with that
+    conservative limit, so behaviour is unchanged apart from the extra queue.
     """
 
     # Embedding
@@ -793,6 +818,11 @@ class LightRAG:
         # Directly use llm_response_cache, don't create a new object
         hashing_kv = self.llm_response_cache
 
+        # Keep the raw provider function for the role layer, which binds its own
+        # hashing_kv and kwargs. The wrapped function below stays as the base
+        # ``llm_model_func`` so every existing call path keeps working.
+        base_llm_func = self.llm_model_func
+
         # Get timeout from LLM model kwargs for dynamic timeout calculation
         self.llm_model_func = priority_limit_async_func_call(
             self.llm_model_max_async,
@@ -806,7 +836,64 @@ class LightRAG:
             )
         )
 
+        # Build the per-role queues. Each role gets its own limiter so a burst
+        # of extraction cannot starve queries (and vice versa). ``max_async``
+        # defaults to 1 per role rather than inheriting the base limit: with
+        # four roles per instance and up to 50 cached knowledge bases,
+        # inheriting would multiply the effective concurrency by four.
+        self._init_role_llm_states(base_llm_func)
+
         self._storages_status = StoragesStatus.CREATED
+
+    def _init_role_llm_states(self, base_llm_func) -> None:
+        """Seed and build the per-role LLM wrappers.
+
+        An explicit ``role_llm_configs`` entry wins; otherwise the role inherits
+        the base function and a conservative concurrency of 1.
+        """
+        user_role_configs = self.role_llm_configs or {}
+        if not isinstance(user_role_configs, Mapping):
+            raise TypeError(
+                "role_llm_configs must be a Mapping or None, got "
+                f"{type(user_role_configs).__name__}"
+            )
+        unknown_roles = [role for role in user_role_configs if role not in ROLE_NAMES]
+        if unknown_roles:
+            raise ValueError(
+                f"Unknown role_llm_configs key(s): "
+                f"{', '.join(repr(r) for r in unknown_roles)}. "
+                f"Valid roles are: {', '.join(sorted(ROLE_NAMES))}"
+            )
+
+        self._role_llm_states: dict[str, _RoleLLMState] = {}
+        for spec in ROLES:
+            override = user_role_configs.get(spec.name)
+            if override is None:
+                cfg = RoleLLMConfig()
+            elif isinstance(override, RoleLLMConfig):
+                cfg = override
+            elif isinstance(override, Mapping):
+                cfg = RoleLLMConfig(**dict(override))
+            else:
+                raise TypeError(
+                    f"role_llm_configs[{spec.name!r}] must be RoleLLMConfig or "
+                    f"a dict, got {type(override).__name__}"
+                )
+
+            max_async, _ = _role_max_async_seed(spec, user_role_configs)
+            if max_async is None:
+                # Conservative default: one in-flight call per role.
+                max_async = 1
+
+            self._role_llm_states[spec.name] = _RoleLLMState(
+                raw_func=cfg.func or base_llm_func,
+                kwargs=cfg.kwargs,
+                max_async=max_async,
+                timeout=cfg.timeout,
+                metadata=dict(cfg.metadata or {}),
+            )
+
+        self._rebuild_role_llm_funcs()
 
     async def initialize_storages(self):
         """Storage initialization must be called one by one to prevent deadlock"""

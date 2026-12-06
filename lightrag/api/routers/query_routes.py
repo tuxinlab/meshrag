@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from lightrag.base import QueryParam
 from lightrag.api.rag_manager import UnknownKnowledgeBaseError
 from lightrag.api.utils_api import get_combined_auth_dependency
+from lightrag.query_validation import validate_query_not_empty, validate_rag_query
 from lightrag.utils import logger
 
 
@@ -46,9 +47,27 @@ class ExternalKBConfig(BaseModel):
 
 class QueryRequest(BaseModel):
     query: str = Field(
-        min_length=3,
+        # Deliberately no min_length: a character count treats "   " as long
+        # enough and a two-character CJK query ("红烧") as too short. The
+        # validators below measure weighted length instead.
         description="The query text",
     )
+
+    @field_validator("query", mode="after")
+    @classmethod
+    def _query_not_blank(cls, query: str) -> str:
+        # Applies to every mode, including bypass: a bypass query still has to
+        # carry a prompt, it is only exempt from the retrieval minimum.
+        return validate_query_not_empty(query)
+
+    @model_validator(mode="after")
+    def _enforce_rag_query_minimum(self) -> "QueryRequest":
+        # A retrieval query needs enough signal to match anything. Weighted
+        # length counts a CJK character as two English-equivalent ones, so a
+        # two-character Chinese word passes while whitespace does not.
+        if self.mode != "bypass":
+            validate_rag_query(self.query)
+        return self
 
     mode: Literal["local", "global", "hybrid", "naive", "mix", "bypass"] = Field(
         default="mix",

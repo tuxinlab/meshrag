@@ -418,6 +418,56 @@ def parse_args() -> argparse.Namespace:
     args.token_auto_renew = get_env_value("TOKEN_AUTO_RENEW", True, bool)
     args.token_renew_threshold = get_env_value("TOKEN_RENEW_THRESHOLD", 0.5, float)
 
+    # Per-role LLM overrides. Each role may point at a different binding/model
+    # so extraction can run on a cheap model while queries use a strong one.
+    # Unset keys inherit the base LLM_* settings.
+    args.role_llm_configs = {
+        role: {
+            key: value
+            for key, value in (
+                (
+                    "model",
+                    get_env_value(f"{prefix}_LLM_MODEL", None, special_none=True),
+                ),
+                (
+                    "binding",
+                    get_env_value(f"{prefix}_LLM_BINDING", None, special_none=True),
+                ),
+                (
+                    "host",
+                    get_env_value(
+                        f"{prefix}_LLM_BINDING_HOST", None, special_none=True
+                    ),
+                ),
+                (
+                    "api_key",
+                    get_env_value(
+                        f"{prefix}_LLM_BINDING_API_KEY", None, special_none=True
+                    ),
+                ),
+                (
+                    "max_async",
+                    get_env_value(
+                        f"{prefix}_MAX_ASYNC_LLM", None, int, special_none=True
+                    ),
+                ),
+                (
+                    "timeout",
+                    get_env_value(
+                        f"{prefix}_LLM_TIMEOUT", None, int, special_none=True
+                    ),
+                ),
+            )
+            if value is not None
+        }
+        for role, prefix in (
+            ("extract", "EXTRACT"),
+            ("keyword", "KEYWORD"),
+            ("query", "QUERY"),
+            ("vlm", "VLM"),
+        )
+    }
+
     # Rerank model configuration
     args.rerank_model = get_env_value("RERANK_MODEL", None)
     args.rerank_binding_host = get_env_value("RERANK_BINDING_HOST", None)

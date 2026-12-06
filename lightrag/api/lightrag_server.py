@@ -1146,6 +1146,48 @@ def create_app(args):
     # Initialize RAGManager
     try:
 
+        def build_role_llm_configs():
+            """Translate ``{ROLE}_LLM_*`` settings into RoleLLMConfig objects.
+
+            A role only gets an entry when the operator configured something for
+            it; otherwise it inherits the base function and the conservative
+            per-role concurrency of 1. This keeps the default behaviour
+            unchanged while allowing e.g. EXTRACT_LLM_MODEL to run extraction on
+            a cheaper model than queries.
+            """
+            from lightrag.llm_roles import RoleLLMConfig
+
+            role_cfgs = {}
+            for role, settings in (args.role_llm_configs or {}).items():
+                if not settings:
+                    continue
+                binding = settings.get("binding") or args.llm_binding
+                func = create_llm_model_func(binding)
+                kwargs = dict(settings)
+                model = kwargs.pop("model", None)
+                kwargs.pop("binding", None)
+                host = kwargs.pop("host", None)
+                api_key = kwargs.pop("api_key", None)
+                max_async = kwargs.pop("max_async", None)
+                timeout = kwargs.pop("timeout", None)
+
+                if host:
+                    kwargs["base_url"] = host
+                if api_key:
+                    kwargs["api_key"] = api_key
+                if model:
+                    kwargs["model"] = model
+
+                role_cfgs[role] = RoleLLMConfig(
+                    func=func,
+                    kwargs=kwargs or None,
+                    max_async=max_async,
+                    timeout=timeout,
+                )
+            return role_cfgs or None
+
+        role_llm_configs = build_role_llm_configs()
+
         def create_rag(workspace: str) -> LightRAG:
             return LightRAG(
                 working_dir=args.working_dir,
@@ -1153,6 +1195,7 @@ def create_app(args):
                 llm_model_func=create_llm_model_func(args.llm_binding),
                 llm_model_name=args.llm_model,
                 llm_model_max_async=args.max_async,
+                role_llm_configs=role_llm_configs,
                 summary_max_tokens=args.summary_max_tokens,
                 summary_context_size=args.summary_context_size,
                 chunk_token_size=int(args.chunk_size),
