@@ -1938,6 +1938,26 @@ class RAGManager:
         # Step 6: Build final context_str
         context_str = self._build_context_from_merged(merged_data, mode, _multi_kb_keys)
 
+        # Step 6b: Measure the ACTUAL rendered multi-KB context, not just the
+        # estimate above. The estimate excludes the multi-KB template's own
+        # framing and the reference list, so the merged context could still
+        # overflow the model window. Drop lowest-ranked chunks (and their now
+        # unused references) until it fits; report if nothing fits.
+        context_str, budget_failure = self._enforce_multi_kb_budget(
+            context_str=context_str,
+            merged_data=merged_data,
+            mode=mode,
+            max_total_tokens=max_total_tokens,
+            sys_prompt_tokens=sys_prompt_tokens,
+            query_tokens=query_tokens,
+            tokenizer=tokenizer,
+            multi_kb_keys=_multi_kb_keys,
+        )
+        if budget_failure is not None:
+            merged_data["status"] = "failure"
+            merged_data["message"] = budget_failure
+            return merged_data, ""
+
         # Step 7: Clean internal reference_ids to avoid leaking into API output
         for c in merged_data.get("chunks", []):
             c.pop("reference_ids", None)
@@ -1950,6 +1970,109 @@ class RAGManager:
         )
 
         return merged_data, context_str
+
+    def _enforce_multi_kb_budget(
+        self,
+        *,
+        context_str: str,
+        merged_data: Dict[str, Any],
+        mode: str,
+        max_total_tokens: int,
+        sys_prompt_tokens: int,
+        query_tokens: int,
+        tokenizer,
+        multi_kb_keys: set,
+    ) -> tuple[str, str | None]:
+        """Trim the merged context until it fits, or report that it cannot.
+
+        The single-KB path measures its rendered context the same way. Doing it
+        here separately (rather than reusing single-KB truncation) is deliberate:
+        the multi-KB templates differ, and the merged reference list is keyed by
+        (kb_id, file_path), so it has to be rebuilt from what survives.
+
+        Returns ``(context_str, failure_message)``.
+        """
+        budget = max_total_tokens - sys_prompt_tokens - query_tokens
+        if budget <= 0:
+            return (
+                context_str,
+                f"Token budget exhausted: the system prompt and query alone need "
+                f"{sys_prompt_tokens + query_tokens} tokens of a "
+                f"{max_total_tokens}-token budget.",
+            )
+
+        used = len(tokenizer.encode(context_str))
+        if used <= budget:
+            return context_str, None
+
+        logger.warning(
+            f"Multi-KB rendered context is {used} tokens against a "
+            f"{budget}-token budget; dropping lowest-ranked chunks"
+        )
+
+        chunks = list(merged_data.get("chunks", []))
+        while chunks and used > budget:
+            chunks.pop()
+            merged_data["chunks"] = chunks
+            # Rebuild references from the chunks that survived, plus the ones
+            # still cited by entities/relations, then renumber.
+            still_used = set()
+            for e in merged_data.get("entities", []):
+                if e.get("reference_id"):
+                    still_used.add(str(e["reference_id"]))
+            for r in merged_data.get("relationships", []):
+                if r.get("reference_id"):
+                    still_used.add(str(r["reference_id"]))
+            for c in chunks:
+                if c.get("reference_id"):
+                    still_used.add(str(c.get("reference_id")))
+            survivors = [
+                ref
+                for ref in merged_data.get("references", [])
+                if str(ref.get("reference_id")) in still_used
+            ]
+            renumbered = []
+            for new_id, ref in enumerate(survivors, start=1):
+                ref_copy = ref.copy()
+                ref_copy["reference_id"] = str(new_id)
+                renumbered.append(ref_copy)
+            merged_data["references"] = renumbered
+
+            # Rebuild every reference_id against the renumbered list.
+            old_to_new = {
+                str(old.get("reference_id")): str(new.get("reference_id"))
+                for old, new in zip(survivors, renumbered)
+            }
+
+            def _remap(holder: dict) -> None:
+                old = holder.get("reference_id")
+                if old is not None:
+                    holder["reference_id"] = old_to_new.get(str(old), "")
+                for ev in holder.get("evidence", []) or []:
+                    old_ev = ev.get("reference_id")
+                    if old_ev is not None:
+                        ev["reference_id"] = old_to_new.get(str(old_ev), "")
+
+            for holder in (
+                merged_data.get("entities", [])
+                + merged_data.get("relationships", [])
+                + chunks
+            ):
+                _remap(holder)
+
+            context_str = self._build_context_from_merged(
+                merged_data, mode, multi_kb_keys
+            )
+            used = len(tokenizer.encode(context_str))
+
+        if used > budget:
+            return (
+                context_str,
+                f"Token budget exhausted even after dropping every chunk: "
+                f"{used} tokens needed against a {budget}-token budget. Increase "
+                f"MAX_TOTAL_TOKENS or reduce the number of knowledge bases.",
+            )
+        return context_str, None
 
     def _build_fallback_context(self, merged_data: Dict[str, Any], mode: str) -> str:
         """Build a basic context string without token budget control (fallback when no tokenizer)."""

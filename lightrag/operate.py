@@ -4280,6 +4280,157 @@ async def _merge_all_chunks(
     return merged_chunks
 
 
+async def _attach_content_headings(
+    chunks: list[dict], text_chunks_db: BaseKVStorage | None, tokenizer
+) -> None:
+    """Backfill ``content_headings`` onto chunks in place.
+
+    Paragraph-semantic chunking stores each chunk's heading path, but the vector
+    store does not carry it and the round-robin merge drops it, so the path is
+    looked up by ``chunk_id`` in the text-chunk storage. Only chunks with a real
+    parent chain get the field, keeping the JSON sent to the model tight.
+
+    Giving the model the section path is what lets it tell a definition in
+    "1.2 Scope" from the same words in "4.1 Limitations" — the whole point of
+    chunking by heading in the first place.
+    """
+    if not text_chunks_db or not chunks:
+        return
+    try:
+        from lightrag.chunk_schema import format_parent_headings
+
+        chunk_ids = [c.get("chunk_id") for c in chunks]
+        chunk_data_list = await text_chunks_db.get_by_ids(chunk_ids)
+        for chunk, data in zip(chunks, chunk_data_list):
+            if not isinstance(data, dict):
+                continue
+            # Prefer the stored nested heading block; fall back to the flat
+            # parent path for chunks written before the sidecar existed.
+            path = format_parent_headings(data)
+            if not path:
+                heading = data.get("heading")
+                if isinstance(heading, dict):
+                    parent = heading.get("parent_headings") or []
+                    own = heading.get("heading")
+                    parts = [str(p) for p in parent if p]
+                    if own:
+                        parts.append(str(own))
+                    path = " → ".join(parts)
+            if path:
+                chunk["content_headings"] = path
+    except Exception as e:
+        # Heading metadata is an enhancement; losing it must not fail a query.
+        logger.debug(f"Could not attach content headings: {e}")
+
+
+def _enforce_rendered_context_budget(
+    result: str,
+    kg_context_template: str,
+    entities_str: str,
+    relations_str: str,
+    chunks_context: list[dict],
+    reference_list: list[dict],
+    truncated_chunks: list[dict],
+    max_total_tokens: int,
+    sys_prompt_tokens: int,
+    query_tokens: int,
+    tokenizer,
+) -> tuple[str, str | None, list[dict], list[dict], list[dict]]:
+    """Trim chunks until the RENDERED context actually fits the budget.
+
+    The upstream-of-this-check estimates subtract a fixed buffer and never count
+    the reference list, JSON framing or separators, so a context could pass the
+    estimate and still overflow the model's window — where it is truncated
+    silently, dropping exactly the evidence the answer needed.
+
+    Chunks are dropped from the tail (lowest ranked) one at a time, and the
+    chunk list and reference list are rebuilt together so a citation can never
+    point at a chunk that was removed. Returns
+    ``(rendered, failure_message, chunks_context, reference_list, truncated)``;
+    ``failure_message`` is non-None when not even one chunk fits.
+    """
+    budget = max_total_tokens - sys_prompt_tokens - query_tokens
+    if budget <= 0:
+        return (
+            result,
+            f"Token budget exhausted: the system prompt and query alone need "
+            f"{sys_prompt_tokens + query_tokens} tokens of a "
+            f"{max_total_tokens}-token budget.",
+            chunks_context,
+            reference_list,
+            truncated_chunks,
+        )
+
+    def _render(chunks_ctx: list[dict], refs: list[dict]) -> str:
+        text_units = "\n".join(
+            json.dumps(unit, ensure_ascii=False) for unit in chunks_ctx
+        )
+        refs_str = "\n".join(
+            f"[{ref['reference_id']}] {ref['file_path']}"
+            for ref in refs
+            if ref.get("reference_id")
+        )
+        return kg_context_template.format(
+            entities_str=entities_str,
+            relations_str=relations_str,
+            text_chunks_str=text_units,
+            reference_list_str=refs_str,
+        )
+
+    rendered = result
+    used = len(tokenizer.encode(rendered))
+    if used <= budget:
+        return rendered, None, chunks_context, reference_list, truncated_chunks
+
+    logger.warning(
+        f"Rendered context is {used} tokens against a {budget}-token budget; "
+        f"dropping lowest-ranked chunks"
+    )
+
+    current_chunks = list(chunks_context)
+    current_refs = list(reference_list)
+    current_truncated = list(truncated_chunks)
+    while current_chunks and used > budget:
+        current_chunks.pop()
+        current_truncated.pop()
+        # Rebuild the reference list from what remains, so no citation dangles.
+        remaining_ids = {
+            str(chunk.get("reference_id"))
+            for chunk in current_chunks
+            if chunk.get("reference_id") is not None
+        }
+        current_refs = [
+            ref for ref in current_refs if str(ref.get("reference_id")) in remaining_ids
+        ]
+        rendered = _render(current_chunks, current_refs)
+        used = len(tokenizer.encode(rendered))
+
+    if used > budget:
+        return (
+            rendered,
+            f"Token budget exhausted even after dropping every chunk: "
+            f"{used} tokens needed against a {budget}-token budget. Increase "
+            f"MAX_TOTAL_TOKENS or reduce the query size.",
+            chunks_context,
+            reference_list,
+            truncated_chunks,
+        )
+
+    if not current_chunks:
+        # Everything was dropped; the KG entities/relations alone are over
+        # budget. Report rather than sending a prompt that will be truncated.
+        return (
+            rendered,
+            f"Token budget exhausted: the knowledge-graph context alone exceeds "
+            f"the {budget}-token budget.",
+            chunks_context,
+            reference_list,
+            truncated_chunks,
+        )
+
+    return rendered, None, current_chunks, current_refs, current_truncated
+
+
 async def _build_context_str(
     entities_context: list[dict],
     relations_context: list[dict],
@@ -4390,8 +4541,30 @@ async def _build_context_str(
             {
                 "reference_id": chunk["reference_id"],
                 "content": chunk["content"],
+                # Carried through when the chunker recorded it; a merged dict
+                # update below backfills it for vector-sourced chunks too.
+                **(
+                    {"content_headings": chunk["content_headings"]}
+                    if chunk.get("content_headings")
+                    else {}
+                ),
             }
         )
+
+    # Attach the section path from the text-chunk store. Vector chunks never
+    # carry it, and the round-robin merge drops it from graph chunks, so without
+    # this the heading recorded at chunking time never reaches the model.
+    # (Callers backfill merged_chunks beforehand; this mirrors the field onto the
+    # projection actually serialized into the prompt.)
+    by_ref = {
+        str(c.get("reference_id")): c.get("content_headings")
+        for c in truncated_chunks
+        if c.get("content_headings")
+    }
+    for entry in chunks_context:
+        headings = by_ref.get(str(entry.get("reference_id")))
+        if headings:
+            entry["content_headings"] = headings
 
     text_units_str = "\n".join(
         json.dumps(text_unit, ensure_ascii=False) for text_unit in chunks_context
@@ -4444,6 +4617,39 @@ async def _build_context_str(
         text_chunks_str=text_units_str,
         reference_list_str=reference_list_str,
     )
+
+    # Final measurement of the ACTUAL rendered context. Everything above works
+    # from estimates, and estimates miss the separators, JSON framing and
+    # reference list, so a context that "fit" could still overflow the model's
+    # window and be silently truncated upstream. Trim chunks until the rendered
+    # text fits; if even one chunk cannot fit, report a budget failure instead
+    # of sending an oversized prompt.
+    result, budget_status, chunks_context, reference_list, truncated_chunks = (
+        _enforce_rendered_context_budget(
+            result=result,
+            kg_context_template=kg_context_template,
+            entities_str=entities_str,
+            relations_str=relations_str,
+            chunks_context=chunks_context,
+            reference_list=reference_list,
+            truncated_chunks=truncated_chunks,
+            max_total_tokens=max_total_tokens,
+            sys_prompt_tokens=sys_prompt_tokens,
+            query_tokens=query_tokens,
+            tokenizer=tokenizer,
+        )
+    )
+    if budget_status is not None:
+        final_data = convert_to_user_format(
+            [],
+            [],
+            [],
+            [],
+            query_param.mode,
+        )
+        final_data["status"] = "failure"
+        final_data["message"] = budget_status
+        return "", final_data
 
     # Always return both context and complete data structure (unified approach)
     logger.debug(
@@ -4565,6 +4771,10 @@ async def _build_query_context(
         return None
 
     # Stage 4: Build final LLM context with dynamic token processing
+    # Backfill the section path before the context is assembled: vector chunks
+    # never carry it and the round-robin merge drops it from graph chunks, so
+    # without this the heading recorded at chunking time never reaches the model.
+    await _attach_content_headings(merged_chunks, text_chunks_db, None)
     # _build_context_str now always returns tuple[str, dict]
     context, raw_data = await _build_context_str(
         entities_context=truncation_result["entities_context"],
