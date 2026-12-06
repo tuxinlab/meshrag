@@ -1,0 +1,228 @@
+"""Deterministic OpenAI-compatible stub for offline end-to-end verification.
+
+The project's real providers may be unavailable in a given environment (expired
+subscription, no local model). Storage, chunking and pipeline behaviour does not
+depend on model *quality*, so a deterministic stub verifies it reproducibly.
+
+Serves:
+  POST /v1/embeddings        -> bag-of-characters vectors (overlap => similarity)
+  POST /v1/chat/completions  -> keyword extraction, entity extraction (JSON or
+                                delimiter format), or a canned answer
+
+Run: python tests/support/stub_openai.py [port]
+"""
+
+import base64
+import hashlib
+import json
+import re
+import struct
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+EMBED_DIM = 2048
+TUPLE = "<|#|>"
+COMPLETE = "<|COMPLETE|>"
+FUNCTION_CHARS = set("是在由的了于和与及或为被把对从到向以之其该这那个我你他她它")
+
+
+def deterministic_vector(text: str, dim: int = EMBED_DIM) -> list[float]:
+    """Bag-of-characters embedding: texts sharing characters end up similar."""
+    accum = [0.0] * dim
+    for ch in text:
+        digest = hashlib.sha256(ch.encode()).digest()
+        for i in range(0, 32, 4):
+            idx = struct.unpack("<I", digest[i : i + 4])[0] % dim
+            sign = 1.0 if digest[(i + 1) % 32] & 1 else -1.0
+            accum[idx] += sign
+    if not any(accum):
+        accum[0] = 1.0
+    norm = sum(v * v for v in accum) ** 0.5
+    return [v / norm for v in accum]
+
+
+def chinese_entities(text: str, limit: int = 6) -> list[str]:
+    """Entity-like Chinese terms: the leading content run of each clause."""
+    names: list[str] = []
+    for clause in re.split(r"[。，、；：！？\s]+", text):
+        clause = clause.strip()
+        while clause and clause[0] in FUNCTION_CHARS:
+            clause = clause[1:]
+        run = []
+        for ch in clause:
+            if ch in FUNCTION_CHARS or not ("\u4e00" <= ch <= "\u9fff"):
+                break
+            run.append(ch)
+            if len(run) >= 4:
+                break
+        if len(run) >= 2:
+            name = "".join(run)
+            if name not in names:
+                names.append(name)
+        if len(names) >= limit:
+            break
+    return names
+
+
+def keywords_payload(prompt: str) -> dict:
+    runs = re.findall(r"[\u4e00-\u9fff]{2,}", prompt)
+    terms: list[str] = []
+    if runs:
+        question = runs[-1]
+        for candidate in (question, question[:4], question[:3], question[:2]):
+            if len(candidate) >= 2 and candidate not in terms:
+                terms.append(candidate)
+    if not terms:
+        words = [
+            w
+            for w in re.findall(r"[A-Za-z]{3,}", prompt)
+            if w.lower() not in ("high", "level", "keywords", "json", "low")
+        ]
+        terms = words[-3:] or ["solar", "system"]
+    return {"high_level_keywords": terms[:2], "low_level_keywords": terms[:4]}
+
+
+def entity_records(prompt: str) -> str:
+    lines = [ln.strip() for ln in prompt.splitlines() if len(ln.strip()) > 8]
+    body = " ".join(lines[-15:]) if lines else ""
+    names = chinese_entities(body) or ["Alpha", "Beta"]
+
+    if '"entities"' in prompt or '"relations"' in prompt:
+        entities = [
+            {
+                "entity_name": name,
+                "entity_type": "Concept",
+                "description": f"{name} is described in the source document.",
+            }
+            for name in names
+        ]
+        relations = [
+            {
+                "source_entity": left,
+                "target_entity": right,
+                "relationship_keywords": "related,association",
+                "description": f"{left} is related to {right}.",
+            }
+            for left, right in zip(names, names[1:])
+        ]
+        return json.dumps(
+            {"entities": entities, "relations": relations}, ensure_ascii=False
+        )
+
+    statements = [
+        f"entity{TUPLE}{n}{TUPLE}Concept{TUPLE}{n} is described in the source document."
+        for n in names
+    ]
+    for left, right in zip(names, names[1:]):
+        statements.append(
+            f"relation{TUPLE}{left}{TUPLE}{right}{TUPLE}related,association"
+            f"{TUPLE}{left} is related to {right}."
+        )
+    statements.append(COMPLETE)
+    return "\n".join(statements)
+
+
+def completion_for(prompt: str) -> str:
+    lowered = prompt.lower()
+    if "high_level_keywords" in lowered or "关键词" in prompt:
+        return json.dumps(keywords_payload(prompt), ensure_ascii=False)
+    if "entity" in lowered and ("relation" in lowered or "relationship" in lowered):
+        return entity_records(prompt)
+    return "根据提供的上下文，这是一个基于知识图谱的回答。"
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, status, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path.rstrip("/").endswith("/models"):
+            self._send(200, {"object": "list", "data": [{"id": "stub-chat"}]})
+            return
+        self._send(404, {"error": {"message": "not found"}})
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            body = json.loads(raw or b"{}")
+        except json.JSONDecodeError:
+            self._send(400, {"error": {"message": "bad json"}})
+            return
+
+        path = self.path.split("?")[0].rstrip("/")
+
+        if path.endswith("/embeddings"):
+            texts = body.get("input") or []
+            if isinstance(texts, str):
+                texts = [texts]
+            dim = body.get("dimensions") or EMBED_DIM
+            data = [
+                {"object": "embedding", "index": i, "embedding": deterministic_vector(t, dim)}
+                for i, t in enumerate(texts)
+            ]
+            if body.get("encoding_format") == "base64":
+                for item in data:
+                    packed = struct.pack(
+                        f"<{len(item['embedding'])}f", *item["embedding"]
+                    )
+                    item["embedding"] = base64.b64encode(packed).decode()
+            self._send(
+                200,
+                {
+                    "object": "list",
+                    "data": data,
+                    "model": body.get("model", "stub"),
+                    "usage": {"prompt_tokens": 1, "total_tokens": 1},
+                },
+            )
+            return
+
+        if path.endswith("/chat/completions"):
+            messages = body.get("messages") or []
+            prompt = "\n".join(
+                str(m.get("content", "")) for m in messages if isinstance(m, dict)
+            )
+            self._send(
+                200,
+                {
+                    "id": "stub-1",
+                    "object": "chat.completion",
+                    "created": 0,
+                    "model": body.get("model", "stub"),
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": completion_for(prompt),
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 1,
+                        "completion_tokens": 1,
+                        "total_tokens": 2,
+                    },
+                },
+            )
+            return
+
+        self._send(404, {"error": {"message": f"unsupported path {path}"}})
+
+
+if __name__ == "__main__":
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 9622
+    print(f"stub listening on http://127.0.0.1:{port}/v1", flush=True)
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

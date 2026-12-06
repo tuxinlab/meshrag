@@ -153,3 +153,33 @@ class CircuitBreakerOpenError(Exception):
             f"Consecutive failures: {failure_count}. "
             f"Requests will be retried after {recovery_timeout:.1f}s recovery timeout."
         )
+
+
+class BlocksSidecarCorruptError(ValueError):
+    """Raised when a ``*.blocks.jsonl`` sidecar has invalid encoding or rows.
+
+    Invalid JSON or UTF-8, or a content row without a string ``content`` field,
+    mean the parse-time structure of the document is damaged. Paragraph-semantic
+    chunking raises this instead of chunking the rows that still parse (which
+    would silently lose the damaged row's text) or degrading to another strategy
+    (which is recorded nowhere). The pipeline marks the document FAILED.
+
+    Retrying does not help: a pre-parsed document reuses its existing sidecar.
+    The document must be deleted and uploaded again so the parser regenerates it.
+    """
+
+    def __init__(
+        self,
+        blocks_path: str,
+        reason: str,
+        line_number: int | None = None,
+    ) -> None:
+        line_note = f" at line {line_number}" if line_number is not None else ""
+        super().__init__(
+            f"blocks.jsonl at {blocks_path} is corrupt{line_note}: {reason}. "
+            "Paragraph-semantic chunking cannot use a damaged sidecar; delete "
+            "the document and upload it again to regenerate it."
+        )
+        self.blocks_path = blocks_path
+        self.reason = reason
+        self.line_number = line_number

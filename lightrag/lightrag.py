@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from functools import partial
+from pathlib import Path
 from typing import (
     Any,
     AsyncIterator,
@@ -381,6 +382,25 @@ class LightRAG:
         - `chunk_order_index` (int): Zero-based index indicating the chunk's order in the document.
 
     Defaults to `chunking_by_token_size` if not specified.
+    """
+
+    chunking_strategy: str = field(
+        default_factory=lambda: os.getenv("CHUNKING_STRATEGY", "F").strip().upper()
+    )
+    """Which built-in chunking strategy to use.
+
+    ``F`` (default) is the original fixed token window. ``P`` is
+    paragraph-semantic: it reads the ``.blocks.jsonl`` sidecar produced by a
+    native parser and splits on document headings, so a chunk never mixes the
+    tail of one section with the head of the next.
+
+    ``P`` degrades to ``F`` for a document with no sidecar, which is what makes
+    this safe to enable per knowledge base: documents already ingested keep
+    their existing chunks, since chunking only runs for new uploads. Changing
+    the strategy does not rewrite stored chunks.
+
+    Only applies when ``chunking_func`` is left at its default; a custom
+    chunking function always wins.
     """
 
     # Embedding
@@ -1535,6 +1555,7 @@ class LightRAG:
         file_paths: str | list[str] | None = None,
         track_id: str | None = None,
         overwrite: bool = False,
+        sidecars: dict[str, str] | None = None,
     ) -> str:
         """
         Pipeline for Processing Documents
@@ -1553,6 +1574,8 @@ class LightRAG:
                 dup-FAILED 记录；设为 True：检测到内容重复时先删除旧文档（含其 chunks/
                 实体/关系）再重新入队，用于"文件名不同但内容相同"的覆盖场景。删除未成功
                 （如 pipeline 繁忙）时回退到 dup 记录。
+            sidecars: 可选，file_path → sidecar 位置的映射。带 sidecar 的文档在
+                启用 P 分块时会按标题切分；缺失则回退到固定窗口分块。
 
         Returns:
             str: tracking ID for monitoring processing status
@@ -1614,6 +1637,11 @@ class LightRAG:
                 compute_mdhash_id(content, prefix="doc-"): {
                     "content": content,
                     "file_path": path,
+                    **(
+                        {"sidecar_location": sidecars[path]}
+                        if sidecars and path in sidecars
+                        else {}
+                    ),
                 }
                 for content, path in unique_content_with_paths.items()
             }
@@ -1744,11 +1772,19 @@ class LightRAG:
             return
 
         # 4. Store document content in full_docs and status in doc_status
-        #    Store full document content separately
+        #    Store full document content separately.
+        #    ``sidecar_location`` is carried through (when the caller supplied
+        #    one) so paragraph-semantic chunking can find the parsed blocks.
+        #    It is absent for raw text, and the chunker degrades to F then.
         full_docs_data = {
             doc_id: {
                 "content": contents[doc_id]["content"],
                 "file_path": contents[doc_id]["file_path"],
+                **(
+                    {"sidecar_location": contents[doc_id]["sidecar_location"]}
+                    if contents[doc_id].get("sidecar_location")
+                    else {}
+                ),
             }
             for doc_id in new_docs.keys()
         }
@@ -2327,15 +2363,42 @@ class LightRAG:
                                 )
                             content = content_data["content"]
 
-                            # Call chunking function, supporting both sync and async implementations
-                            chunking_result = self.chunking_func(
-                                self.tokenizer,
-                                content,
-                                split_by_character,
-                                split_by_character_only,
-                                self.chunk_overlap_token_size,
-                                self.chunk_token_size,
-                            )
+                            # Call chunking function, supporting both sync and async implementations.
+                            # ``P`` (paragraph-semantic) needs the parsed sidecar and falls
+                            # back to ``F`` when this document has none — so a KB that only
+                            # contains raw text behaves exactly as before.
+                            strategy = (self.chunking_strategy or "F").upper()
+                            chunking_result: Any = None
+                            if strategy == "P":
+                                sidecar_location = (content_data or {}).get(
+                                    "sidecar_location"
+                                )
+                                blocks_path = self._resolve_sidecar_blocks_path(
+                                    sidecar_location
+                                )
+                                if blocks_path is not None:
+                                    from lightrag.chunker.paragraph_semantic import (
+                                        chunking_by_paragraph_semantic,
+                                    )
+
+                                    chunking_result = chunking_by_paragraph_semantic(
+                                        self.tokenizer,
+                                        content,
+                                        self.chunk_token_size,
+                                        blocks_path=str(blocks_path),
+                                        chunk_overlap_token_size=self.chunk_overlap_token_size,
+                                        doc_id=doc_id,
+                                    )
+
+                            if chunking_result is None:
+                                chunking_result = self.chunking_func(
+                                    self.tokenizer,
+                                    content,
+                                    split_by_character,
+                                    split_by_character_only,
+                                    self.chunk_overlap_token_size,
+                                    self.chunk_token_size,
+                                )
 
                             # If result is awaitable, await to get actual result
                             if inspect.isawaitable(chunking_result):
@@ -4297,6 +4360,43 @@ class LightRAG:
                     pipeline_status["latest_message"] = completion_msg
                     pipeline_status["history_messages"].append(completion_msg)
                     logger.info(completion_msg)
+
+    def _resolve_sidecar_blocks_path(self, sidecar_location: str | None):
+        """Locate ``*.blocks.jsonl`` from a stored ``sidecar_location``.
+
+        Accepts a ``file:`` URI (what the sidecar writer records) or a plain
+        filesystem path. Returns ``None`` when the location is absent or the
+        directory does not hold a blocks file, which makes the caller fall back
+        to fixed-window chunking instead of failing the document.
+        """
+        if not sidecar_location:
+            return None
+        try:
+            from urllib.parse import unquote, urlparse
+
+            text = str(sidecar_location).strip()
+            parsed = urlparse(text)
+            if parsed.scheme == "file":
+                raw = unquote(parsed.path)
+                # Windows: "/C:/dir" -> "C:/dir"; keep UNC paths intact.
+                if raw.startswith("/") and len(raw) > 2 and raw[2] == ":":
+                    raw = raw[1:]
+                directory = Path(raw)
+            else:
+                directory = Path(text)
+
+            candidates = sorted(directory.glob("*.blocks.jsonl"))
+            if candidates:
+                return candidates[0]
+            # Fall back to a direct file reference.
+            if directory.is_file():
+                return directory
+        except Exception as e:
+            logger.warning(
+                f"[{self.workspace}] Could not resolve sidecar location "
+                f"{sidecar_location!r}: {e}"
+            )
+        return None
 
     def _admin_write_gate_required(self) -> bool:
         """Whether admin graph writes need serialization on this instance.

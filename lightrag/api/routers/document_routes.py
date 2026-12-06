@@ -1274,6 +1274,59 @@ def _extract_pdf_pypdf(file_bytes: bytes, password: str = None) -> str:
     return content
 
 
+def _native_docx_parse_enabled() -> bool:
+    """Whether the native DOCX parser should be used for this upload.
+
+    Native parsing runs when the operator selected paragraph-semantic chunking,
+    because that is the only consumer of its sidecar. Everything else keeps the
+    python-docx path, so enabling this changes nothing unless P is chosen.
+    """
+    strategy = (os.getenv("CHUNKING_STRATEGY") or "F").strip().upper()
+    return strategy == "P"
+
+
+async def _parse_docx_native(
+    rag, file_path: Path, doc_id: str | None = None
+) -> tuple[str, str] | None:
+    """Parse a DOCX with the native engine, producing a blocks sidecar.
+
+    Returns ``(merged_text, sidecar_location)`` or ``None`` when the parse
+    produced nothing usable, so the caller can fall back to python-docx instead
+    of failing the upload.
+    """
+    try:
+        from lightrag.parser.base import ParseContext
+        from lightrag.parser.docx.parser import NativeDocxParser
+
+        ctx = ParseContext(
+            rag=rag,
+            doc_id=doc_id or file_path.stem,
+            file_path=str(file_path),
+            content_data={"source_file": str(file_path)},
+            parsed_root=file_path.parent,
+        )
+        result = await NativeDocxParser().parse(ctx)
+        text = result.content or ""
+        if not text.strip():
+            return None
+        sidecar = ""
+        if result.blocks_path:
+            from lightrag.utils import sidecar_uri_for
+
+            sidecar = sidecar_uri_for(Path(result.blocks_path).parent)
+        logger.info(
+            f"[Native DOCX] parsed {file_path.name}: "
+            f"{len(text)} chars, sidecar={'yes' if sidecar else 'no'}"
+        )
+        return text, sidecar
+    except Exception as e:
+        logger.warning(
+            f"[Native DOCX] failed for {file_path.name}, falling back to "
+            f"python-docx: {e}"
+        )
+        return None
+
+
 def _extract_docx(file_bytes: bytes) -> str:
     """Extract DOCX content including tables in document order (synchronous).
 
@@ -1754,6 +1807,9 @@ async def pipeline_enqueue_file(
         content = ""
         ext = file_path.suffix.lower()
         file_size = 0
+        # file_path -> sidecar location, filled by the native parse path below
+        # and handed to the enqueue call so P chunking can find it.
+        sidecar_by_path: dict[str, str] = {}
 
         # Get file size for error reporting
         try:
@@ -1963,8 +2019,23 @@ async def pipeline_enqueue_file(
                                 logger.warning(
                                     f"DOCLING engine configured but not available for {file_path.name}. Falling back to python-docx."
                                 )
-                            # Use python-docx (non-blocking via to_thread)
-                            content = await asyncio.to_thread(_extract_docx, file)
+                            # Native parse keeps heading levels and table
+                            # structure, and writes the blocks sidecar that
+                            # paragraph-semantic chunking needs. Only used when
+                            # that strategy is selected, so the default path
+                            # stays byte-identical to the previous behaviour.
+                            native = None
+                            if _native_docx_parse_enabled():
+                                native = await _parse_docx_native(
+                                    rag, file_path, doc_id=None
+                                )
+                            if native is not None:
+                                content, sidecar_location = native
+                                if sidecar_location:
+                                    sidecar_by_path[file_path.name] = sidecar_location
+                            else:
+                                # Use python-docx (non-blocking via to_thread)
+                                content = await asyncio.to_thread(_extract_docx, file)
                     except Exception as e:
                         error_files = [
                             {
@@ -2110,6 +2181,7 @@ async def pipeline_enqueue_file(
                     file_paths=file_path.name,
                     track_id=track_id,
                     overwrite=overwrite,
+                    sidecars=sidecar_by_path or None,
                 )
 
                 logger.info(

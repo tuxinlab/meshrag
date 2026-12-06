@@ -10,6 +10,7 @@ import inspect
 import json
 import logging
 import logging.handlers
+import math
 import os
 import re
 import time
@@ -46,6 +47,9 @@ from lightrag.constants import (
 
 # Precompile regex pattern for JSON sanitization (module-level, compiled once)
 _SURROGATE_PATTERN = re.compile(r"[\uD800-\uDFFF\uFFFE\uFFFF]")
+# C0 control characters and DEL, excluding tab/newline/carriage-return so
+# intentional whitespace in parsed blocks survives.
+_CONTROL_CHAR_PATTERN_ALL = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]")
 
 
 class SafeStreamHandler(logging.StreamHandler):
@@ -272,6 +276,52 @@ def set_verbose_debug(enabled: bool):
 
 
 statistic_data = {"llm_call": 0, "llm_cache": 0, "embed_call": 0}
+
+
+def make_lightrag_doc_content(merged_text: str) -> str:
+    """Build the ``full_docs.content`` value for a parsed document record.
+
+    The ``{{LRdoc}}`` marker distinguishes parsed-format content from raw text;
+    the body is the merged text from the ``.blocks.jsonl`` content rows, so
+    fixed-window chunking can run identically on either input (the marker is
+    stripped at chunking time).
+    """
+    return f"{{{{LRdoc}}}}{merged_text or ''}"
+
+
+def sidecar_uri_for(parsed_artifact_dir) -> str:
+    """Build the canonical sidecar URI for a local artifact directory.
+
+    Always ends with ``/`` so a reader can tell a directory from a file.
+    ``Path.as_uri()`` keeps a Windows drive in the path (``file:///C:/...``)
+    rather than the authority.
+    """
+    from pathlib import Path as _Path
+
+    p = _Path(parsed_artifact_dir).resolve()
+    uri = p.as_uri()
+    return uri if uri.endswith("/") else uri + "/"
+
+
+def parse_optional_float(raw: str | None) -> float | None:
+    """Decode env strings (or any text) into ``float | None``.
+
+    Empty string and the literal ``"None"`` (case-insensitive) collapse to
+    ``None`` so a knob can be left un-set in ``.env`` and the consumer falls
+    back to its own default. Any other non-numeric value raises ``ValueError``
+    so a misconfigured env fails loudly at parse time instead of silently
+    downstream. Non-finite values (``nan`` / ``inf``) are rejected: they parse
+    as floats but corrupt chunker thresholds.
+    """
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped or stripped.lower() == "none":
+        return None
+    value = float(stripped)
+    if not math.isfinite(value):
+        raise ValueError(f"expected a finite float, got {raw!r}")
+    return value
 
 
 def safe_log_value(value: str, max_length: int = 200) -> str:
@@ -1230,6 +1280,23 @@ def _sanitize_string_for_json(text: str) -> str:
     return _SURROGATE_PATTERN.sub("", text)
 
 
+def strip_control_characters(text: str, replacement_char: str = "") -> str:
+    """Remove control/separator chars and surrogates while preserving text.
+
+    Strips surrogates and C0 control characters (keeping ``\\t``/``\\n``/``\\r``)
+    but deliberately does *not* ``html.unescape`` or ``.strip()`` the result.
+
+    Safe for text carrying intentional markup — parsed sidecar block content
+    holds ``<table>``/``<drawing>``/``<equation>`` tags, where unescaping
+    ``&lt;`` would corrupt the markup. For control-char-free input it returns
+    the string unchanged.
+    """
+    if not text:
+        return text
+    text = _SURROGATE_PATTERN.sub(replacement_char, text)
+    return _CONTROL_CHAR_PATTERN_ALL.sub(replacement_char, text)
+
+
 class SanitizingJSONEncoder(json.JSONEncoder):
     """
     Custom JSON encoder that sanitizes data during serialization.
@@ -1395,6 +1462,170 @@ class Tokenizer:
             The decoded string.
         """
         return self.tokenizer.decode(tokens)
+
+    # ------------------------------------------------------------------
+    # Encode-verified split / truncate contract
+    # ------------------------------------------------------------------
+    #
+    # BPE token counts are not monotonic in text length: a shorter substring
+    # can encode to MORE tokens than the longer text it came from. So nothing
+    # short of re-encoding the actual candidate can be trusted to fit a budget.
+    # Every span returned below is independently re-encoded and verified.
+    #
+    # Implemented on the base class with ``encode`` only, so third-party
+    # Tokenizer subclasses get correct behaviour without implementing anything
+    # new. ``TiktokenTokenizer`` overrides these with a decode_with_offsets
+    # fast path.
+
+    def _bounded_prefix_span(
+        self, content: str, start_char: int, max_tokens: int
+    ) -> TokenSpan:
+        """Longest prefix of ``content[start_char:]`` that fits ``max_tokens``.
+
+        Retreat is exponential in characters (1, 2, 4, 8, ...) and strictly
+        one-directional, so a candidate is never revisited.
+        """
+        remaining = content[start_char:]
+        if not remaining:
+            return TokenSpan(start_char, start_char, 0)
+
+        # Exponential growth: the largest k with len(encode(prefix_k)) <= max.
+        low, high = 0, len(remaining)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if len(self.encode(remaining[:mid])) <= max_tokens:
+                low = mid
+            else:
+                high = mid - 1
+
+        if low > 0:
+            candidate = remaining[:low]
+            return TokenSpan(start_char, start_char + low, len(self.encode(candidate)))
+
+        # Not even one character fits. A single code point can itself span
+        # several tokens, so report precisely rather than returning an empty
+        # span the caller would mistake for "nothing to do".
+        first_cp = remaining[0]
+        first_cp_tokens = len(self.encode(first_cp))
+        if first_cp_tokens > max_tokens:
+            raise TokenBudgetError(max_tokens, first_cp_tokens, remaining[:80])
+        return TokenSpan(start_char, start_char + 1, first_cp_tokens)
+
+    def truncate_by_token_limit(self, content: str, max_tokens: int) -> TokenSpan:
+        """The longest prefix of ``content`` that encodes to <= ``max_tokens``.
+
+        The returned span's ``content[start:end]`` is a verbatim substring and
+        is guaranteed to re-encode within the budget.
+        """
+        if max_tokens <= 0:
+            raise ValueError(f"max_tokens must be positive, got {max_tokens}")
+        if not content:
+            return TokenSpan(0, 0, 0)
+
+        total_tokens = len(self.encode(content))
+        if total_tokens <= max_tokens:
+            return TokenSpan(0, len(content), total_tokens)
+        return self._bounded_prefix_span(content, 0, max_tokens)
+
+    def split_by_token_limit(
+        self, content: str, max_tokens: int, overlap_tokens: int = 0
+    ) -> List[TokenSpan]:
+        """Split ``content`` into consecutive spans, each verified to fit.
+
+        Args:
+            content: Text to split.
+            max_tokens: Per-span token ceiling.
+            overlap_tokens: Tokens of the previous span to repeat at the start
+                of the next one. Clamped to one less than the previous span's
+                own length so the split always advances.
+        """
+        if max_tokens <= 0:
+            raise ValueError(f"max_tokens must be positive, got {max_tokens}")
+        if overlap_tokens < 0:
+            raise ValueError(
+                f"overlap_tokens must be non-negative, got {overlap_tokens}"
+            )
+        if not content:
+            return []
+
+        total_tokens = len(self.encode(content))
+        if total_tokens <= max_tokens:
+            return [TokenSpan(0, len(content), total_tokens)]
+
+        spans: List[TokenSpan] = []
+        cursor = 0
+        total_len = len(content)
+        while cursor < total_len:
+            span = self._bounded_prefix_span(content, cursor, max_tokens)
+            spans.append(span)
+            if span.end <= cursor:
+                # Defensive: never loop forever on a degenerate tokenizer.
+                break
+            if span.end >= total_len:
+                break
+            # Rewind by the overlap, measured in characters would be inexact;
+            # rewind in tokens by re-deriving the char offset is what the
+            # tiktoken fast path does. Here, approximate the overlap by backing
+            # up proportionally, then verify — the next span re-encodes anyway.
+            if overlap_tokens <= 0:
+                cursor = span.end
+                continue
+            overlap_chars = 0
+            if span.token_count > 0:
+                overlap_chars = min(
+                    span.end - span.start,
+                    max(
+                        1,
+                        round(
+                            len(content[span.start : span.end])
+                            * overlap_tokens
+                            / span.token_count
+                        ),
+                    ),
+                )
+            cursor = max(span.end - overlap_chars, span.start + 1)
+        return spans
+
+
+class TokenSpan:
+    """A character-offset span into an original string, plus its token count.
+
+    ``content[start:end]`` is always a verbatim substring of the string that
+    produced this span — never a decoded reconstruction — and re-encoding it
+    yields exactly ``token_count`` tokens, guaranteed ``<= max_tokens``.
+    """
+
+    __slots__ = ("start", "end", "token_count")
+
+    def __init__(self, start: int, end: int, token_count: int):
+        self.start = start
+        self.end = end
+        self.token_count = token_count
+
+    def __repr__(self) -> str:
+        return (
+            f"TokenSpan(start={self.start}, end={self.end}, "
+            f"token_count={self.token_count})"
+        )
+
+
+class TokenBudgetError(Exception):
+    """Not even the first complete code point fits within the budget.
+
+    Carries the fields needed to diagnose the failure without re-deriving
+    them: the budget that was violated, the encoded token count of that single
+    code point under the same tokenizer, and a bounded preview.
+    """
+
+    def __init__(self, max_tokens: int, code_point_token_count: int, preview: str):
+        self.max_tokens = max_tokens
+        self.code_point_token_count = code_point_token_count
+        self.preview = preview
+        super().__init__(
+            f"Cannot fit content within max_tokens={max_tokens}: the first "
+            f"complete Unicode code point alone encodes to "
+            f"{code_point_token_count} token(s). Preview: {preview!r}"
+        )
 
 
 class TiktokenTokenizer(Tokenizer):
