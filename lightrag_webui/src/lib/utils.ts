@@ -65,3 +65,36 @@ export const createSelectors = <S extends UseBoundStore<StoreApi<object>>>(_stor
 
   return store
 }
+
+/**
+ * Retrieval-weight of a query, in English-equivalent characters.
+ *
+ * Must stay in sync with `lightrag/query_validation.py`: a query needs a weight
+ * of at least 3 to be worth sending to retrieval, and CJK characters count as
+ * two because a two-character Chinese word carries roughly the same signal as a
+ * three-letter English one. Blocks end where Unicode ends them, so every CJK
+ * extension is covered without a per-codepoint table.
+ */
+const WIDE_RANGES: ReadonlyArray<readonly [number, number]> = [
+  [0x2e80, 0x33ff], // CJK radicals, Kangxi, symbols, kana, bopomofo, Hangul
+  [0x3400, 0x4dbf], // CJK Unified Ideographs Extension A
+  [0x4e00, 0x9fff], // CJK Unified Ideographs
+  [0xa960, 0xa97f], // Hangul Jamo Extended-A
+  [0xac00, 0xd7ff], // Hangul Syllables and Jamo Extended-B
+  [0xf900, 0xfaff], // CJK Compatibility Ideographs
+  [0xfe30, 0xfe4f], // CJK Compatibility Forms
+  [0xff00, 0xffee], // Halfwidth and Fullwidth Forms
+  [0x20000, 0x3fffd], // CJK planes 2 and 3 (extensions B-J and future)
+]
+
+export const queryWeight = (text: string): number => {
+  let weight = 0
+  for (const ch of text.trim()) {
+    const code = ch.codePointAt(0) ?? 0
+    const wide = WIDE_RANGES.some(([lo, hi]) => code >= lo && code <= hi)
+    // Whitespace carries no retrieval signal.
+    if (/\s/.test(ch)) continue
+    weight += wide ? 2 : 1
+  }
+  return weight
+}

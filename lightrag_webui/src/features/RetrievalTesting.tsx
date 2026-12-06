@@ -2,7 +2,7 @@ import Textarea from '@/components/ui/Textarea'
 import Input from '@/components/ui/Input'
 import Button from '@/components/ui/Button'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { throttle } from '@/lib/utils'
+import { throttle, queryWeight } from '@/lib/utils'
 import { queryText, queryTextStream } from '@/api/lightrag'
 import { errorMessage } from '@/lib/utils'
 import { useSettingsStore } from '@/stores/settings'
@@ -237,6 +237,17 @@ export default function RetrievalTesting() {
         }
         modeOverride = mode
         actualQuery = query
+      }
+
+      // Mirror the backend's retrieval minimum so an obviously too-short query
+      // is rejected here instead of coming back as a raw 400 body. A CJK
+      // character counts as two English-equivalent characters, matching
+      // lightrag/query_validation.py — so a two-character Chinese word passes
+      // while a single letter does not. `bypass` goes straight to the model and
+      // is exempt from the minimum, exactly as on the server.
+      if (modeOverride !== 'bypass' && queryWeight(actualQuery) < 3) {
+        setInputError(t('retrievePanel.retrieval.queryTooShort'))
+        return
       }
 
       // Clear error message
