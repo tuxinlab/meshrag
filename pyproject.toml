@@ -29,6 +29,10 @@ dependencies = [
     # Recursive-character chunking (strategy "R"); paragraph-semantic chunking
     # ("P") also uses it when a long section has to be split further.
     "langchain-text-splitters>=0.3,<2",
+    # Semantic vector chunking (strategy "V"). The chunker degrades to "F" with a
+    # warning when this is absent, so it is listed here for a complete install
+    # rather than as a hard runtime requirement.
+    "langchain-experimental>=0.3.2,<1",
     "nano-vectordb",
     "networkx",
     "numpy>=1.24.0,<3.0.0",

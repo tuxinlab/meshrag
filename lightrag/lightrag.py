@@ -2456,7 +2456,38 @@ class LightRAG(_RoleLLMMixin):
                             # contains raw text behaves exactly as before.
                             strategy = (self.chunking_strategy or "F").upper()
                             chunking_result: Any = None
-                            if strategy == "P":
+                            if strategy == "V":
+                                # Semantic vector chunking: places breakpoints
+                                # where adjacent sentences diverge in embedding
+                                # space, so a chunk boundary falls on a topic
+                                # change rather than a token count. Falls back to
+                                # F when no embedder is available, which keeps a
+                                # misconfigured deployment working.
+                                if self.embedding_func is not None:
+                                    try:
+                                        from lightrag.chunker.semantic_vector import (
+                                            chunking_by_semantic_vector,
+                                        )
+
+                                        chunking_result = await chunking_by_semantic_vector(
+                                            self.tokenizer,
+                                            content,
+                                            self.chunk_token_size,
+                                            embedding_func=self.embedding_func,
+                                            embedding_batch_num=self.embedding_batch_num,
+                                        )
+                                    except Exception as e:
+                                        logger.warning(
+                                            f"Semantic (V) chunking failed for "
+                                            f"{file_path}, falling back to F: {e}"
+                                        )
+                                        chunking_result = None
+                                else:
+                                    logger.warning(
+                                        f"Chunking strategy V needs an embedding "
+                                        f"function; falling back to F for {file_path}"
+                                    )
+                            elif strategy == "P":
                                 sidecar_location = (content_data or {}).get(
                                     "sidecar_location"
                                 )

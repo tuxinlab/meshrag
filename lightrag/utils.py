@@ -2,6 +2,8 @@ from __future__ import annotations
 import weakref
 
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import asyncio
 import html
@@ -17,7 +19,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from functools import wraps
+from functools import partial, wraps
 from hashlib import md5
 from typing import (
     Any,
@@ -3793,3 +3795,59 @@ def generate_reference_list_from_chunks(
         reference_list.append({"reference_id": str(i + 1), "file_path": file_path})
 
     return reference_list, updated_chunks
+
+
+# ---------------------------------------------------------------------------
+# Chunking executor
+# ---------------------------------------------------------------------------
+# Chunking strategies may call a synchronous embedder (semantic chunking embeds
+# every sentence window). Doing that on the event loop would stall every
+# concurrent request for the duration of the embedding round trip, so it runs on
+# a dedicated single-worker pool — single worker because the strategies share one
+# tokenizer instance and do not need intra-chunking parallelism.
+_CHUNKING_EXECUTOR: ThreadPoolExecutor | None = None
+_CHUNKING_EXECUTOR_GUARD = threading.Lock()
+CHUNKING_SUBMIT_LIMIT = 8
+
+
+def get_chunking_executor() -> ThreadPoolExecutor:
+    """The process-wide single-worker pool used for chunking work."""
+    global _CHUNKING_EXECUTOR
+    if _CHUNKING_EXECUTOR is None:
+        with _CHUNKING_EXECUTOR_GUARD:
+            if _CHUNKING_EXECUTOR is None:
+                _CHUNKING_EXECUTOR = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="lightrag-chunking"
+                )
+    return _CHUNKING_EXECUTOR
+
+
+async def run_in_chunking_executor(fn: Callable[..., Any], *args: Any, **kwargs) -> Any:
+    """Run a synchronous, chunking-bound callable off the event loop.
+
+    Bounded by a per-loop semaphore so a burst of concurrent ingests cannot
+    queue unbounded submissions ahead of the single worker.
+    """
+    semaphore = _get_loop_semaphore("chunking", CHUNKING_SUBMIT_LIMIT)
+    async with semaphore:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            get_chunking_executor(), partial(fn, *args, **kwargs)
+        )
+
+
+_LOOP_SEMAPHORES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _get_loop_semaphore(name: str, limit: int) -> asyncio.Semaphore:
+    """A semaphore bound to the running loop (a loop-less one would break)."""
+    loop = asyncio.get_running_loop()
+    per_loop = _LOOP_SEMAPHORES.get(loop)
+    if per_loop is None:
+        per_loop = {}
+        _LOOP_SEMAPHORES[loop] = per_loop
+    semaphore = per_loop.get(name)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(limit)
+        per_loop[name] = semaphore
+    return semaphore
