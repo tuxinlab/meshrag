@@ -1314,6 +1314,36 @@ async def _parse_docx_native(
             from lightrag.utils import sidecar_uri_for
 
             sidecar = sidecar_uri_for(Path(result.blocks_path).parent)
+
+            # Fold image descriptions into the text before chunking, so a
+            # document whose meaning lives in its diagrams contributes more than
+            # an empty placeholder. No-op unless VLM_PROCESS_ENABLE is set and
+            # the vlm role resolves; any failure leaves the text untouched.
+            try:
+                from lightrag.image_analysis import (
+                    analyze_images,
+                    inject_image_descriptions,
+                )
+
+                descriptions = await analyze_images(
+                    sidecar_dir=Path(result.blocks_path).parent,
+                    global_config=rag._build_global_config(),
+                    language=str(
+                        (getattr(rag, "addon_params", None) or {}).get(
+                            "language", "English"
+                        )
+                    ),
+                )
+                if descriptions:
+                    # Paragraph-semantic chunking re-reads the sidecar, so the
+                    # description has to land THERE. Injecting the in-memory
+                    # text alone would be discarded at chunk time.
+                    from lightrag.image_analysis import inject_into_sidecar
+
+                    inject_into_sidecar(Path(result.blocks_path), descriptions)
+                    text = inject_image_descriptions(text, descriptions)
+            except Exception as e:
+                logger.warning(f"[Native DOCX] image analysis skipped: {e}")
         logger.info(
             f"[Native DOCX] parsed {file_path.name}: "
             f"{len(text)} chars, sidecar={'yes' if sidecar else 'no'}"

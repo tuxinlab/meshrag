@@ -28,6 +28,8 @@ FUNCTION_CHARS = set("是在由的了于和与及或为被把对从到向以之�
 # Model names seen on chat requests, in call order. Tests assert against this to
 # prove role-specific models are actually routed (extract vs query vs keyword).
 observed_models: list[str] = []
+# One entry per chat request that carried images, holding the image-part count.
+observed_image_parts: list[int] = []
 
 
 def deterministic_vector(text: str, dim: int = EMBED_DIM) -> list[float]:
@@ -152,7 +154,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         # Test-observability endpoint: which chat models were actually asked for.
         if self.path.rstrip("/").endswith("/_observed_models"):
-            self._send(200, {"models": list(observed_models)})
+            self._send(
+                200,
+                {
+                    "models": list(observed_models),
+                    "image_parts": list(observed_image_parts),
+                },
+            )
             return
         if self.path.rstrip("/").endswith("/models"):
             self._send(200, {"object": "list", "data": [{"id": "stub-chat"}]})
@@ -206,9 +214,27 @@ class Handler(BaseHTTPRequestHandler):
 
         if path.endswith("/chat/completions"):
             messages = body.get("messages") or []
-            prompt = "\n".join(
-                str(m.get("content", "")) for m in messages if isinstance(m, dict)
-            )
+            # Count image parts so a test can prove the VLM path received the
+            # image, not just a prompt string.
+            image_parts = 0
+            text_chunks = []
+            for m in messages:
+                if not isinstance(m, dict):
+                    continue
+                content = m.get("content", "")
+                if isinstance(content, list):
+                    for part in content:
+                        if not isinstance(part, dict):
+                            continue
+                        if part.get("type") == "image_url":
+                            image_parts += 1
+                        elif part.get("type") == "text":
+                            text_chunks.append(str(part.get("text", "")))
+                else:
+                    text_chunks.append(str(content))
+            prompt = "\n".join(text_chunks)
+            if image_parts:
+                observed_image_parts.append(image_parts)
             self._send(
                 200,
                 {
