@@ -2691,7 +2691,7 @@ class LightRAG(_RoleLLMMixin):
                                     knowledge_graph_inst=self.chunk_entity_relation_graph,
                                     entity_vdb=self.entities_vdb,
                                     relationships_vdb=self.relationships_vdb,
-                                    global_config=asdict(self),
+                                    global_config=self._build_global_config(),
                                     full_entities_storage=self.full_entities,
                                     full_relations_storage=self.full_relations,
                                     doc_id=doc_id,
@@ -2926,7 +2926,7 @@ class LightRAG(_RoleLLMMixin):
         try:
             chunk_results = await extract_entities(
                 chunk,
-                global_config=asdict(self),
+                global_config=self._build_global_config(),
                 pipeline_status=pipeline_status,
                 pipeline_status_lock=pipeline_status_lock,
                 llm_response_cache=self.llm_response_cache,
@@ -3351,7 +3351,9 @@ class LightRAG(_RoleLLMMixin):
             actual data is nested under the 'data' field, with 'status' and 'message'
             fields at the top level.
         """
-        global_config = asdict(self)
+        # Carries the role callables; a plain asdict() snapshot omits them, so
+        # keyword extraction inside the query would fall back to the base model.
+        global_config = self._build_global_config()
 
         # Create a copy of param to avoid modifying the original
         data_param = QueryParam(
@@ -3473,7 +3475,10 @@ class LightRAG(_RoleLLMMixin):
         """
         logger.debug(f"[aquery_llm] Query param: {param}")
 
-        global_config = asdict(self)
+        # Must carry the role callables: keyword extraction and answer
+        # generation each resolve their role from this mapping, and a plain
+        # asdict() snapshot omits them, silently falling back to the base model.
+        global_config = self._build_global_config()
 
         try:
             query_result = None
@@ -4343,7 +4348,7 @@ class LightRAG(_RoleLLMMixin):
                         relationships_vdb=self.relationships_vdb,
                         text_chunks_storage=self.text_chunks,
                         llm_response_cache=self.llm_response_cache,
-                        global_config=asdict(self),
+                        global_config=self._build_global_config(),
                         pipeline_status=pipeline_status,
                         pipeline_status_lock=pipeline_status_lock,
                         entity_chunks_storage=self.entity_chunks,
@@ -4484,6 +4489,34 @@ class LightRAG(_RoleLLMMixin):
                 f"{sidecar_location!r}: {e}"
             )
         return None
+
+    def _build_global_config(self) -> dict:
+        """Snapshot the instance into the dict the pipeline and parsers read.
+
+        Two things are injected that ``asdict`` cannot represent:
+
+        * ``role_llm_funcs`` — the per-role wrapped callables. Parsers reach the
+          extract role through this (DOCX smart-heading judgment), and it lives
+          in ``_role_llm_states`` rather than as a dataclass field because it
+          holds live queues that must never be deep-copied.
+        * ``addon_params`` — kept as the live mapping, since the pipeline reads
+          ``language``/``entity_types`` from it.
+        """
+        global_config = asdict(self)
+        # asdict turns the EmbeddingFunc into a plain dict; keep the callable.
+        global_config["embedding_func"] = self.embedding_func
+        # Same for the LLM callables, which asdict would stringify.
+        global_config["llm_model_func"] = self.llm_model_func
+        global_config["rerank_model_func"] = self.rerank_model_func
+        global_config["chunking_func"] = self.chunking_func
+
+        states = getattr(self, "_role_llm_states", None) or {}
+        global_config["role_llm_funcs"] = {
+            spec.name: (states[spec.name].wrapped if spec.name in states else None)
+            for spec in ROLES
+        }
+        global_config["addon_params"] = dict(self.addon_params or {})
+        return global_config
 
     def _admin_write_gate_required(self) -> bool:
         """Whether admin graph writes need serialization on this instance.

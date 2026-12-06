@@ -25,6 +25,10 @@ TUPLE = "<|#|>"
 COMPLETE = "<|COMPLETE|>"
 FUNCTION_CHARS = set("是在由的了于和与及或为被把对从到向以之其该这那个我你他她它")
 
+# Model names seen on chat requests, in call order. Tests assert against this to
+# prove role-specific models are actually routed (extract vs query vs keyword).
+observed_models: list[str] = []
+
 
 def deterministic_vector(text: str, dim: int = EMBED_DIM) -> list[float]:
     """Bag-of-characters embedding: texts sharing characters end up similar."""
@@ -146,6 +150,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        # Test-observability endpoint: which chat models were actually asked for.
+        if self.path.rstrip("/").endswith("/_observed_models"):
+            self._send(200, {"models": list(observed_models)})
+            return
         if self.path.rstrip("/").endswith("/models"):
             self._send(200, {"object": "list", "data": [{"id": "stub-chat"}]})
             return
@@ -161,6 +169,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         path = self.path.split("?")[0].rstrip("/")
+        # Record which model each chat call asked for, so a test can prove that
+        # role-specific models (extract vs query vs keyword) are actually used.
+        if path.endswith("/chat/completions"):
+            observed_models.append(str(body.get("model") or ""))
 
         if path.endswith("/embeddings"):
             texts = body.get("input") or []
@@ -168,7 +180,11 @@ class Handler(BaseHTTPRequestHandler):
                 texts = [texts]
             dim = body.get("dimensions") or EMBED_DIM
             data = [
-                {"object": "embedding", "index": i, "embedding": deterministic_vector(t, dim)}
+                {
+                    "object": "embedding",
+                    "index": i,
+                    "embedding": deterministic_vector(t, dim),
+                }
                 for i, t in enumerate(texts)
             ]
             if body.get("encoding_format") == "base64":

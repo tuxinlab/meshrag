@@ -547,18 +547,27 @@ def create_app(args):
             if history_messages is None:
                 history_messages = []
 
+            # A per-role override may name its own model/host/key/timeout. Those
+            # arrive in kwargs and must WIN over the server-wide defaults below,
+            # otherwise a role configured to use a different model would silently
+            # keep querying the base one.
+            model = kwargs.pop("model", None) or args.llm_model
+            base_url = kwargs.pop("base_url", None) or args.llm_binding_host
+            api_key = kwargs.pop("api_key", None) or args.llm_binding_api_key
+            role_timeout = kwargs.pop("timeout", None)
+
             # Use pre-processed configuration to avoid repeated parsing
-            kwargs["timeout"] = llm_timeout
+            kwargs["timeout"] = role_timeout if role_timeout is not None else llm_timeout
             if config_cache.openai_llm_options:
                 kwargs.update(config_cache.openai_llm_options)
 
             return await openai_complete_if_cache(
-                args.llm_model,
+                model,
                 prompt,
                 system_prompt=system_prompt,
                 history_messages=history_messages,
-                base_url=args.llm_binding_host,
-                api_key=args.llm_binding_api_key,
+                base_url=base_url,
+                api_key=api_key,
                 **kwargs,
             )
 
@@ -1187,6 +1196,11 @@ def create_app(args):
             return role_cfgs or None
 
         role_llm_configs = build_role_llm_configs()
+        if role_llm_configs:
+            logger.info(
+                "Per-role LLM overrides active: "
+                + ", ".join(sorted(role_llm_configs))
+            )
 
         def create_rag(workspace: str) -> LightRAG:
             return LightRAG(

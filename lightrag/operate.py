@@ -295,6 +295,19 @@ async def _handle_entity_relation_summary(
         current_list = new_summaries
 
 
+def _role_llm_func(global_config: dict, role: str) -> callable:
+    """The callable for ``role``, falling back to the base LLM function.
+
+    Roles let an operator point extraction at a cheaper model than queries. The
+    fallback covers two cases: a config built before the role layer existed (no
+    ``role_llm_funcs`` key) and a role whose wrapper failed to build. A missing
+    role must never mean "no LLM", only "use the base one".
+    """
+    role_funcs = global_config.get("role_llm_funcs") or {}
+    func = role_funcs.get(role)
+    return func if func is not None else global_config["llm_model_func"]
+
+
 async def _summarize_descriptions(
     description_type: str,
     description_name: str,
@@ -313,7 +326,8 @@ async def _summarize_descriptions(
     Returns:
         Summarized description string
     """
-    use_llm_func: callable = global_config["llm_model_func"]
+    # Summarization is document-understanding work, so it runs the extract role.
+    use_llm_func: callable = _role_llm_func(global_config, "extract")
     # Apply higher priority (8) to entity/relation summary tasks
     use_llm_func = partial(use_llm_func, _priority=8)
 
@@ -3007,7 +3021,9 @@ async def extract_entities(
                     "User cancelled during entity extraction"
                 )
 
-    use_llm_func: callable = global_config["llm_model_func"]
+    # Entity/relation extraction is the bulk of ingestion cost, so it gets its
+    # own role and can run on a cheaper model than queries.
+    use_llm_func: callable = _role_llm_func(global_config, "extract")
     entity_extract_max_gleaning = global_config["entity_extract_max_gleaning"]
 
     # JSON mode is opt-in via configuration and falls back per-response: a cache
@@ -3359,7 +3375,8 @@ async def kg_query(
     if query_param.model_func:
         use_model_func = query_param.model_func
     else:
-        use_model_func = global_config["llm_model_func"]
+        # Keyword extraction has its own role; a per-query override still wins.
+        use_model_func = _role_llm_func(global_config, "keyword")
         # Apply higher priority (5) to query relation LLM function
         use_model_func = partial(use_model_func, _priority=5)
 
@@ -3473,7 +3490,15 @@ async def kg_query(
         )
         response = cached_response
     else:
-        response = await use_model_func(
+        # Answer generation is a different role from keyword extraction: an
+        # operator may run keywords on a small model and answers on a large
+        # one, and reusing the keyword function here silently ignored that.
+        if query_param.model_func:
+            answer_func = query_param.model_func
+        else:
+            answer_func = _role_llm_func(global_config, "query")
+            answer_func = partial(answer_func, _priority=5)
+        response = await answer_func(
             user_query,
             system_prompt=sys_prompt,
             history_messages=query_param.conversation_history,
@@ -3619,7 +3644,7 @@ async def extract_keywords_only(
     if param.model_func:
         use_model_func = param.model_func
     else:
-        use_model_func = global_config["llm_model_func"]
+        use_model_func = _role_llm_func(global_config, "keyword")
         # Apply higher priority (5) to query relation LLM function
         use_model_func = partial(use_model_func, _priority=5)
 
@@ -5463,7 +5488,8 @@ async def naive_query(
     if query_param.model_func:
         use_model_func = query_param.model_func
     else:
-        use_model_func = global_config["llm_model_func"]
+        # Answer generation runs the query role.
+        use_model_func = _role_llm_func(global_config, "query")
         # Apply higher priority (5) to query relation LLM function
         use_model_func = partial(use_model_func, _priority=5)
 

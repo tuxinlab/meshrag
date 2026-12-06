@@ -35,6 +35,32 @@ class UnknownKnowledgeBaseError(ValueError):
 class RAGManager:
     """Manages multiple LightRAG instances, each representing a distinct knowledge base."""
 
+    @staticmethod
+    def _query_llm_func(rag, param):
+        """The LLM callable to answer with.
+
+        Precedence: an explicit per-query override, then the instance's ``query``
+        role, then the base function. Going through the role matters because a
+        deployment may point queries at a stronger model than extraction; calling
+        ``rag.llm_model_func`` directly would silently bypass that and use the
+        base model instead.
+
+        The role lookup is deliberately strict about types. A permissive
+        ``getattr`` here would accept any truthy stand-in (a mock, a partial
+        instance) and hand back something that is not a working callable.
+        """
+        if getattr(param, "model_func", None):
+            return param.model_func
+
+        states = getattr(rag, "_role_llm_states", None)
+        if isinstance(states, dict):
+            query_state = states.get("query")
+            wrapped = getattr(query_state, "wrapped", None)
+            if callable(wrapped):
+                return wrapped
+
+        return rag.llm_model_func
+
     def __init__(
         self,
         rag_factory: Callable[[str], LightRAG],
@@ -708,9 +734,7 @@ class RAGManager:
             first_rag = await self.get_rag(kb_ids[0])
         else:
             first_rag = await self.get_rag(self.default_kb)
-        use_model_func = (
-            param.model_func if param.model_func else first_rag.llm_model_func
-        )
+        use_model_func = self._query_llm_func(first_rag, param)
 
         response = await use_model_func(
             query,
@@ -786,7 +810,7 @@ class RAGManager:
             first_rag = await self.get_rag(kb_ids[0])
         else:
             first_rag = await self.get_rag(self.default_kb)
-        use_llm_func = param.model_func or first_rag.llm_model_func
+        use_llm_func = self._query_llm_func(first_rag, param)
         # _priority=8：与单 KB bypass 路径 (lightrag.py) 保持一致，确保高优先级
         use_llm_func = partial(use_llm_func, _priority=8)
 
@@ -1281,9 +1305,7 @@ class RAGManager:
             first_rag = await self.get_rag(kb_ids[0])
         else:
             first_rag = await self.get_rag(self.default_kb)
-        use_model_func = (
-            param.model_func if param.model_func else first_rag.llm_model_func
-        )
+        use_model_func = self._query_llm_func(first_rag, param)
 
         response = await use_model_func(
             query,
