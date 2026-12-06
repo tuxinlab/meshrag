@@ -4,6 +4,7 @@ Utility functions for the LightRAG API.
 
 import os
 import argparse
+import hmac
 from typing import Optional, List, Tuple
 import sys
 import time
@@ -117,9 +118,14 @@ def get_combined_auth_dependency(api_key: Optional[str] = None):
         # 1. Check if path is in whitelist
         path = request.url.path
         for pattern, is_prefix in whitelist_patterns:
-            if (is_prefix and path.startswith(pattern)) or (
-                not is_prefix and path == pattern
-            ):
+            if is_prefix:
+                # 按路径段边界匹配，而不是裸 startswith。``/api/*`` 若用
+                # startswith，当服务挂载在 /api 下时会豁免全部路由——整个 API
+                # 免鉴权。这里要求 ``/api`` 本身或其子路径，而共享前缀的兄弟
+                # 路由（如 /apis）不被豁免。
+                if path == pattern or path.startswith(pattern + "/"):
+                    return  # Whitelist path, allow access
+            elif path == pattern:
                 return  # Whitelist path, allow access
 
         # 2. Validate token first if provided in the request (Ensure 401 error if token is invalid)
@@ -223,10 +229,14 @@ def get_combined_auth_dependency(api_key: Optional[str] = None):
             return
 
         # 4. Validate API key if provided and API-Key authentication is configured
+        # Constant-time comparison: a plain ``==`` short-circuits on the first
+        # mismatched byte, leaking how much of a guess was correct.
         if (
             api_key_configured
             and api_key_header_value
-            and api_key_header_value == api_key
+            and hmac.compare_digest(
+                api_key_header_value.encode("utf-8"), api_key.encode("utf-8")
+            )
         ):
             return  # API key validation successful
 

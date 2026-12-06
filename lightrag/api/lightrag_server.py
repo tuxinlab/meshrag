@@ -67,6 +67,8 @@ from lightrag.kg.shared_storage import (
 )
 from fastapi.security import OAuth2PasswordRequestForm
 from lightrag.api.auth import auth_handler
+from lightrag.api.login_rate_limit import LoginRateLimiter
+from lightrag.api.passwords import hash_password, verify_password  # noqa: F401
 
 # use the .env that is inside the current folder
 # allows to use different .env file for each lightrag instance
@@ -435,6 +437,13 @@ def create_app(args):
 
     app = FastAPI(**app_kwargs)
 
+    # Brute-force protection for /login (CWE-307). One limiter per app: state is
+    # in-process and only needs to outlive an attack, not a deployment.
+    login_rate_limiter = LoginRateLimiter(
+        max_attempts=getattr(args, "login_max_failed_attempts", 5),
+        window_seconds=float(getattr(args, "login_lockout_window_seconds", 300)),
+    )
+
     # Add custom validation error handler for /query/data endpoint
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(
@@ -473,11 +482,16 @@ def create_app(args):
             return ["*"]
         return [origin.strip() for origin in origins_str.split(",")]
 
-    # Add CORS middleware
+    # Add CORS middleware.
+    # A wildcard origin with credentials is both invalid per the CORS spec and
+    # unsafe: browsers reject it, and any server that honoured it would let any
+    # site read authenticated responses. Fall back to credentials only when the
+    # operator named explicit origins.
+    allowed_origins = get_cors_origins()
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=get_cors_origins(),
-        allow_credentials=True,
+        allow_origins=allowed_origins,
+        allow_credentials="*" not in allowed_origins,
         allow_methods=["*"],
         allow_headers=["*"],
         expose_headers=[
@@ -1231,7 +1245,11 @@ def create_app(args):
     class KBRequest(BaseModel):
         kb_id: str
 
-    @app.get("/knowledge_bases", tags=["Knowledge Base Management"])
+    @app.get(
+        "/knowledge_bases",
+        tags=["Knowledge Base Management"],
+        dependencies=[Depends(combined_auth)],
+    )
     async def list_knowledge_bases():
         return {
             "status": "success",
@@ -1239,7 +1257,11 @@ def create_app(args):
             "default_kb": rag_manager.default_kb,
         }
 
-    @app.get("/knowledge_bases/stats", tags=["Knowledge Base Management"])
+    @app.get(
+        "/knowledge_bases/stats",
+        tags=["Knowledge Base Management"],
+        dependencies=[Depends(combined_auth)],
+    )
     async def knowledge_base_stats():
         return {
             "status": "success",
@@ -1247,12 +1269,25 @@ def create_app(args):
             "knowledge_bases": await rag_manager.list_kb_stats(),
         }
 
-    @app.post("/knowledge_bases", tags=["Knowledge Base Management"])
+    @app.post(
+        "/knowledge_bases",
+        tags=["Knowledge Base Management"],
+        dependencies=[Depends(combined_auth)],
+    )
     async def create_knowledge_base(req: KBRequest):
-        await rag_manager.get_rag(req.kb_id)
+        # An invalid id must be a 4xx, not a 500: get_rag raises ValueError for
+        # a name that is not a single path component.
+        try:
+            await rag_manager.get_rag(req.kb_id)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         return {"status": "success", "kb_id": req.kb_id}
 
-    @app.delete("/knowledge_bases/{kb_id}", tags=["Knowledge Base Management"])
+    @app.delete(
+        "/knowledge_bases/{kb_id}",
+        tags=["Knowledge Base Management"],
+        dependencies=[Depends(combined_auth)],
+    )
     async def delete_knowledge_base(kb_id: str):
         # The status code must travel inside the response, a `(body, code)` tuple is
         # serialized as a two element JSON array by FastAPI.
@@ -1366,7 +1401,7 @@ def create_app(args):
         }
 
     @app.post("/login")
-    async def login(form_data: OAuth2PasswordRequestForm = Depends()):
+    async def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends()):
         if not auth_handler.accounts:
             # Authentication not configured, return guest token
             guest_token = auth_handler.create_token(
@@ -1383,8 +1418,31 @@ def create_app(args):
                 "webui_description": webui_description,
             }
         username = form_data.username
-        if auth_handler.accounts.get(username) != form_data.password:
-            raise HTTPException(status_code=401, detail="Incorrect credentials")
+
+        # Brute-force protection, keyed by client IP + username so one attacker
+        # cannot lock out unrelated accounts behind a shared proxy address.
+        # X-Forwarded-For is deliberately not trusted.
+        client_host = request.client.host if request.client else "unknown"
+        rate_key = f"{client_host}:{username}"
+        wait = login_rate_limiter.retry_after(rate_key)
+        if wait is not None:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed login attempts. Try again later.",
+                headers={"Retry-After": str(max(1, int(wait + 0.999)))},
+            )
+
+        # Reserve before verification so concurrent requests cannot all pass the
+        # window check while password hashing is in flight.
+        login_rate_limiter.reserve_attempt(rate_key)
+        try:
+            stored = auth_handler.accounts.get(username)
+            if stored is None or not verify_password(form_data.password, stored):
+                login_rate_limiter.commit_failure(rate_key)
+                raise HTTPException(status_code=401, detail="Incorrect credentials")
+            login_rate_limiter.reset(rate_key)
+        finally:
+            login_rate_limiter.release(rate_key)
 
         # Regular user login
         user_token = auth_handler.create_token(

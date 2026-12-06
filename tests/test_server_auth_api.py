@@ -179,9 +179,16 @@ class TestApiKeyMode:
         assert resp.status_code == 200
         assert resp.json()["status"] == "healthy"
 
-    def test_kb_management_has_no_auth_dependency(self, api_key_client):
-        # The inline KB endpoints are deliberately unguarded (matches server code)
+    def test_kb_management_requires_auth(self, api_key_client):
+        # KB management can create and delete whole knowledge bases, so it is
+        # guarded like every other mutating route. An anonymous caller must be
+        # refused rather than able to enumerate or delete KBs.
         resp = api_key_client.get("/knowledge_bases")
+        assert resp.status_code == 403
+
+        resp = api_key_client.get(
+            "/knowledge_bases", headers={"X-API-Key": "unit-test-key-42"}
+        )
         assert resp.status_code == 200
 
     def test_query_rejects_missing_key(self, api_key_client):

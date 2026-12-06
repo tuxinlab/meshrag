@@ -9,6 +9,34 @@ class GPTKeywordExtractionFormat(BaseModel):
     low_level_keywords: list[str]
 
 
+class ExtractedEntityRecord(BaseModel):
+    """One entity as the JSON extraction mode asks the model to return it."""
+
+    entity_name: str
+    entity_type: str = "Other"
+    description: str = ""
+
+
+class ExtractedRelationRecord(BaseModel):
+    """One relation as the JSON extraction mode asks the model to return it."""
+
+    source_entity: str
+    target_entity: str
+    relationship_keywords: str = ""
+    description: str = ""
+
+
+class EntityExtractionResult(BaseModel):
+    """Whole-document extraction result in JSON mode.
+
+    Mirrors the delimiter format's two record kinds. Both lists default to
+    empty so a model that emits only entities, or only relations, still parses.
+    """
+
+    entities: list[ExtractedEntityRecord] = []
+    relations: list[ExtractedRelationRecord] = []
+
+
 class KnowledgeGraphNode(BaseModel):
     id: str
     labels: list[str]

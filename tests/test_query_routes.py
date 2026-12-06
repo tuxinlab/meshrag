@@ -14,8 +14,8 @@ import pytest
 from fastapi.testclient import TestClient
 from unittest.mock import AsyncMock, MagicMock, patch
 
-# /ext/* 模拟端点要求 Bearer token；须与 lightrag/api/routers/query_routes.py 中
-# create_query_routes 内的 EXT_KB_TEST_API_KEY 保持一致。
+# /ext/* 模拟端点要求 Bearer token；密钥由 EXT_KB_TEST_API_KEY 环境变量提供
+# （tests/conftest.py 会为测试进程设置）。
 _EXT_KB_TEST_API_KEY = "ext-kb-test-sk-2026"
 
 

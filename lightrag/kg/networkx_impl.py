@@ -28,6 +28,11 @@ class NetworkXStorage(BaseGraphStorage):
     # 能力标记：支持在截断前按 file_path 预过滤（无类型注解，不成为 dataclass 字段）
     supports_file_path_filter = True
 
+    # 整张图驻留进程内存、以整体为单位提交（GraphML 单文件），且没有 redo log
+    # 可以在 reload 后重放。因此同一 workspace 内的并发写入者必须由上层串行化，
+    # 否则 peer 的提交会让本进程的 _get_graph() reload，静默丢弃尚未发布的变更。
+    requires_single_writer = True
+
     @staticmethod
     def load_nx_graph(file_name) -> nx.Graph:
         if os.path.exists(file_name):
@@ -39,7 +44,16 @@ class NetworkXStorage(BaseGraphStorage):
         logger.info(
             f"[{workspace}] Writing graph with {graph.number_of_nodes()} nodes, {graph.number_of_edges()} edges"
         )
-        nx.write_graphml(graph, file_name)
+        # Write through a sibling tmp and rename: a crash during GraphML
+        # serialization would otherwise leave a truncated file that
+        # load_nx_graph cannot parse, losing the whole graph.
+        from lightrag.file_atomic import atomic_write
+
+        atomic_write(
+            file_name,
+            lambda tmp_path: nx.write_graphml(graph, tmp_path),
+            workspace,
+        )
 
     def __post_init__(self):
         working_dir = self.global_config["working_dir"]
@@ -58,6 +72,13 @@ class NetworkXStorage(BaseGraphStorage):
         self._storage_lock = None
         self.storage_updated = None
         self._graph = None
+
+        # 提交点协议（见 discard_uncommitted_mutations 与 index_done_callback）：
+        # _graph_dirty 由每个 mutator 置位，只在写盘成功后的 _committed 里清零，
+        # 回答"内存是否领先磁盘"；_recovery_reload_pending 在保存/重载失败后置位，
+        # 强制下一次读取丢弃这批没被发布的变更，避免它们被后续无关提交"顺带发布"。
+        self._graph_dirty = False
+        self._recovery_reload_pending = False
 
         # Load initial graph
         preloaded_graph = NetworkXStorage.load_nx_graph(self._graphml_xml_file)
@@ -83,7 +104,16 @@ class NetworkXStorage(BaseGraphStorage):
         )
 
     async def _get_graph(self):
-        """Check if the storage should be reloaded"""
+        """Check if the storage should be reloaded.
+
+        A reload replaces ``self._graph`` wholesale, so it discards any mutation
+        that was applied in memory but not yet published. That is correct only
+        when nothing owes those mutations — i.e. after a failed save, where
+        ``_recovery_reload_pending`` says the batch was already reported as
+        failed (``discard_uncommitted_mutations``):
+        publishing them later as a side effect of an unrelated commit would make
+        a failed operation durable after the fact.
+        """
         # Acquire lock to prevent concurrent read and write
         async with self._storage_lock:
             # Check if data needs to be reloaded
@@ -91,14 +121,51 @@ class NetworkXStorage(BaseGraphStorage):
                 logger.info(
                     f"[{self.workspace}] Process {os.getpid()} reloading graph {self._graphml_xml_file} due to modifications by another process"
                 )
+                if self._graph_dirty and not self._recovery_reload_pending:
+                    # An uncommitted mutation is about to be dropped without
+                    # anyone having reported it failed. Surface it instead of
+                    # losing it silently: the caller can retry or re-ingest.
+                    logger.error(
+                        f"[{self.workspace}] Graph {self._graphml_xml_file} holds "
+                        f"uncommitted mutations that are being discarded by a peer "
+                        f"reload; the operation that applied them must be retried"
+                    )
                 # Reload data
                 self._graph = (
                     NetworkXStorage.load_nx_graph(self._graphml_xml_file) or nx.Graph()
                 )
+                # The reload discharged whatever it dropped.
+                self._graph_dirty = False
+                self._recovery_reload_pending = False
                 # Reset update flag
                 self.storage_updated.value = False
 
             return self._graph
+
+    def discard_uncommitted_mutations(self, reason: str) -> bool:
+        """Owe a reload that drops mutations no commit has published.
+
+        Called by ``LightRAG._admin_write_gate`` on the one exit where an
+        operation's own ``except`` handlers cannot run (a cancellation), while
+        the gate still holds the admin lock, so no other writer can be
+        mid-mutation.
+
+        Arming ``_recovery_reload_pending`` — rather than reloading here — keeps
+        it safe to call from an already-cancelled task: it is a plain attribute
+        write with no ``await``. The next ``_get_graph`` discharges it, and
+        ``index_done_callback`` declines to publish anything until then.
+
+        Returns True when something was actually given up.
+        """
+        if not self._graph_dirty:
+            return False
+        self._recovery_reload_pending = True
+        logger.error(
+            f"[{self.workspace}] Graph {self._graphml_xml_file} holds uncommitted "
+            f"mutations discarded after {reason}; the next read reloads from disk "
+            f"and no commit may publish them"
+        )
+        return True
 
     async def has_node(self, node_id: str) -> bool:
         graph = await self._get_graph()
@@ -143,6 +210,7 @@ class NetworkXStorage(BaseGraphStorage):
         """
         graph = await self._get_graph()
         graph.add_node(node_id, **node_data)
+        self._graph_dirty = True
 
     async def upsert_edge(
         self, source_node_id: str, target_node_id: str, edge_data: dict[str, str]
@@ -155,6 +223,7 @@ class NetworkXStorage(BaseGraphStorage):
         """
         graph = await self._get_graph()
         graph.add_edge(source_node_id, target_node_id, **edge_data)
+        self._graph_dirty = True
 
     async def delete_node(self, node_id: str) -> None:
         """
@@ -166,6 +235,7 @@ class NetworkXStorage(BaseGraphStorage):
         graph = await self._get_graph()
         if graph.has_node(node_id):
             graph.remove_node(node_id)
+            self._graph_dirty = True
             logger.debug(f"[{self.workspace}] Node {node_id} deleted from the graph")
         else:
             logger.warning(
@@ -187,6 +257,7 @@ class NetworkXStorage(BaseGraphStorage):
         for node in nodes:
             if graph.has_node(node):
                 graph.remove_node(node)
+                self._graph_dirty = True
 
     async def remove_edges(self, edges: list[tuple[str, str]]):
         """Delete multiple edges
@@ -203,6 +274,7 @@ class NetworkXStorage(BaseGraphStorage):
         for source, target in edges:
             if graph.has_edge(source, target):
                 graph.remove_edge(source, target)
+                self._graph_dirty = True
 
     async def get_all_labels(self) -> list[str]:
         """
@@ -519,7 +591,15 @@ class NetworkXStorage(BaseGraphStorage):
         return all_edges
 
     async def index_done_callback(self) -> bool:
-        """Save data to disk"""
+        """Save data to disk.
+
+        Returns True only when this process's in-memory graph was published. A
+        declined commit (a peer landed first, or a recovery reload is owed) and
+        a failed write both return False, because in either case the mutations
+        this call was supposed to publish did not reach the file — reporting
+        success there would let the caller mark documents PROCESSED with
+        entities missing.
+        """
         async with self._storage_lock:
             # Check if storage was updated by another process
             if self.storage_updated.value:
@@ -532,7 +612,31 @@ class NetworkXStorage(BaseGraphStorage):
                 )
                 # Reset update flag
                 self.storage_updated.value = False
+                # The reload dropped whatever this process had not published.
+                had_uncommitted = self._graph_dirty
+                self._graph_dirty = False
+                self._recovery_reload_pending = False
+                if had_uncommitted:
+                    logger.error(
+                        f"[{self.workspace}] Commit declined: a peer published "
+                        f"first and this process's uncommitted graph mutations were "
+                        f"discarded instead of saved"
+                    )
                 return False  # Return error
+
+            if self._recovery_reload_pending:
+                # A failed/cancelled operation still owes a reload. Publishing
+                # now would make that reported-failed mutation durable.
+                logger.error(
+                    f"[{self.workspace}] Commit declined: a recovery reload is "
+                    f"pending, so uncommitted mutations must not be published"
+                )
+                self._graph = (
+                    NetworkXStorage.load_nx_graph(self._graphml_xml_file) or nx.Graph()
+                )
+                self._graph_dirty = False
+                self._recovery_reload_pending = False
+                return False
 
         # Acquire lock and perform persistence
         async with self._storage_lock:
@@ -541,12 +645,21 @@ class NetworkXStorage(BaseGraphStorage):
                 NetworkXStorage.write_nx_graph(
                     self._graph, self._graphml_xml_file, self.workspace
                 )
+                # 写盘是提交点：先承认"内存已发布"，再通知 peer。顺序很重要——
+                # 若先通知再失败，本进程会把自己的提交当成 peer 的提交而多一次
+                # 全量重解析。
+                self._graph_dirty = False
+                self._recovery_reload_pending = False
                 # Notify other processes that data has been updated
                 await set_all_update_flags(self.namespace, workspace=self.workspace)
                 # Reset own update flag to avoid self-reloading
                 self.storage_updated.value = False
                 return True  # Return success
             except Exception as e:
+                # 写盘失败后磁盘仍是上一版快照，而内存里是没人认领的变更。
+                # 标记待恢复，让下一次读取丢弃它们——否则后续任意一次无关提交
+                # 都会把这些变更顺带发布出去，使一个已经失败的批次在事后生效。
+                self._recovery_reload_pending = True
                 logger.error(f"[{self.workspace}] Error saving graph: {e}")
                 return False  # Return error
 

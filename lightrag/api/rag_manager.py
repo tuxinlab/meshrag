@@ -163,6 +163,14 @@ class RAGManager:
         if not kb_id:
             raise ValueError("kb_id cannot be empty")
 
+        # A kb_id becomes a directory component under working_dir, and deleting
+        # the knowledge base rmtree's that directory. Reject anything that is
+        # not a single path component here, at the one entry point every API
+        # route funnels through, so a crafted id cannot reach the filesystem.
+        from lightrag.utils import validate_workspace
+
+        validate_workspace(kb_id)
+
         # Fast path
         if kb_id in self._instances:
             async with self._lock:
@@ -339,6 +347,13 @@ class RAGManager:
 
         if not kb_id:
             raise ValueError("kb_id cannot be empty")
+
+        # Deletion drops storages and rmtree's ``working_dir/<kb_id>``, so the
+        # same single-component rule must hold here even though this path does
+        # not create an instance through get_rag().
+        from lightrag.utils import validate_workspace
+
+        validate_workspace(kb_id)
 
         async with self._lock:
             logger.info(

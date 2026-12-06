@@ -23,6 +23,10 @@ import requests
 
 BASE_URL = "http://127.0.0.1:9621"
 
+# Must match EXT_KB_TEST_API_KEY in the server's environment; the mock endpoints
+# now take their bearer key from configuration instead of a hardcoded literal.
+EXT_KB_TEST_KEY = os.environ.get("EXT_KB_TEST_API_KEY", "ext-kb-test-sk-2026")
+
 # Volcano ARK key for the model-switching profile test; supply your own via
 # the environment when running the live suite.
 ARK_API_KEY = os.environ.get("ARK_API_KEY", "")
@@ -338,7 +342,7 @@ class TestLiveExternalKBs:
                 "name": "E2E external retrieval",
                 "type": "retrieval",
                 "url": f"{base}/ext/retrieval",
-                "api_key": "ext-kb-test-sk-2026",
+                "api_key": EXT_KB_TEST_KEY,
                 "top_k": 5,
                 "enabled": True,
             },

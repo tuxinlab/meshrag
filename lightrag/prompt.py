@@ -58,6 +58,9 @@ You are a Knowledge Graph Specialist responsible for extracting entities and rel
 
 ---Examples---
 {examples}
+
+---Important---
+The examples above demonstrate the OUTPUT FORMAT only. Their entity names, types and descriptions are illustrative and must NEVER be copied into your answer. Extract only what the input text actually contains.
 """
 
 PROMPTS["entity_extraction_user_prompt"] = """---Task---
@@ -98,6 +101,89 @@ Based on the last extraction task, identify and extract any **missed or incorrec
 
 <Output>
 """
+
+# ── JSON extraction mode ────────────────────────────────────────────────────
+# Several providers now support a JSON response format, and weaker/open models
+# format nested JSON far more reliably than the four/five-field delimiter
+# protocol (a single dropped `<|#|>` used to cost the whole record). These
+# prompts are used when ENTITY_EXTRACTION_USE_JSON is on; the delimiter prompts
+# above stay as the default and as the fallback for providers without JSON mode.
+#
+# The example block is explicitly labelled a *format* template: models were
+# observed copying the example's entities into the output, which pollutes the
+# graph with people who never appear in the document.
+PROMPTS["entity_extraction_json_system_prompt"] = """---Role---
+You are a Knowledge Graph Specialist responsible for extracting entities and relationships from the input text.
+
+---Instructions---
+1. **Entity Extraction:** Identify clearly defined and meaningful entities in the input text.
+   - `entity_name`: the entity's name. Use title case for case-insensitive names and keep naming consistent across the whole extraction.
+   - `entity_type`: one of `{entity_types}`. If none apply, use `Other`.
+   - `description`: a concise description of the entity's attributes and activities, based *solely* on the input text.
+
+2. **Relationship Extraction:** Identify direct, clearly stated, meaningful relationships between the entities you just extracted.
+   - Decompose an N-ary relationship into multiple binary pairs.
+   - `source_entity` / `target_entity`: must match an extracted `entity_name` exactly.
+   - `relationship_keywords`: comma-separated high-level keywords describing the relationship.
+   - `description`: why the two entities are connected, per the input text.
+
+3. **Relationship Direction & Duplication:** Treat relationships as undirected unless the text says otherwise. Do not emit duplicates.
+
+4. **Context & Objectivity:** Write in the third person. Name the subject explicitly; avoid pronouns such as `this article`, `our company`, `I`, `you`.
+
+5. **Language:** All names, keywords and descriptions must be written in `{language}`. Keep proper nouns in their original language when no accepted translation exists.
+
+---Output Format---
+Return ONE JSON object and nothing else — no prose, no markdown fence:
+```json
+{{
+  "entities": [
+    {{"entity_name": "...", "entity_type": "...", "description": "..."}}
+  ],
+  "relations": [
+    {{"source_entity": "...", "target_entity": "...", "relationship_keywords": "...", "description": "..."}}
+  ]
+}}
+```
+Emit an empty list when a category has no entries. Every `relations` entry must reference entities present in `entities`.
+
+---Format Example (illustrative only)---
+{examples}
+
+This example demonstrates the SHAPE of the answer only. Never copy its names, types or descriptions into your output — extract only what the input text actually contains.
+"""
+
+PROMPTS["entity_extraction_json_user_prompt"] = """---Input Text---
+```
+{input_text}
+```
+
+---Task---
+Extract entities and relationships from the input text above and return the single JSON object described in the system prompt.
+Output language: {language}.
+"""
+
+PROMPTS["entity_continue_extraction_json_user_prompt"] = """---Input Text---
+```
+{input_text}
+```
+
+---Task---
+Review the extraction you already produced for this text. Identify anything **missed** or **incorrectly formatted**, and return the single JSON object described in the system prompt containing ONLY those additions and corrections.
+Do not repeat entries that were already correct and complete.
+Output language: {language}.
+"""
+
+PROMPTS["entity_extraction_json_examples"] = [
+    """Input:
+```
+Alice joined Acme Corp in 2019, where she led the Platform Team.
+```
+Output:
+```json
+{"entities": [{"entity_name": "Alice", "entity_type": "Person", "description": "An employee who joined Acme Corp in 2019."}, {"entity_name": "Acme Corp", "entity_type": "Organization", "description": "The company Alice joined in 2019."}, {"entity_name": "Platform Team", "entity_type": "Organization", "description": "The team Alice led at Acme Corp."}], "relations": [{"source_entity": "Alice", "target_entity": "Acme Corp", "relationship_keywords": "employment,membership", "description": "Alice joined Acme Corp in 2019."}, {"source_entity": "Alice", "target_entity": "Platform Team", "relationship_keywords": "leadership", "description": "Alice led the Platform Team."}]}
+```"""
+]
 
 PROMPTS["entity_extraction_examples"] = [
     """<Entity_types>

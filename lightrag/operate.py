@@ -928,6 +928,149 @@ async def _get_cached_extraction_results(
     return sorted_cached_results  # each item: list(extraction_result, create_time)
 
 
+async def _process_json_extraction_result(
+    result: str,
+    chunk_key: str,
+    timestamp: int,
+    file_path: str = "unknown_source",
+) -> tuple[dict, dict]:
+    """Parse a JSON-mode extraction result into the same shape as the delimiter path.
+
+    Uses ``json_repair`` rather than ``json.loads``: weaker models routinely emit
+    trailing commas, unquoted keys or a truncated tail, and dropping the whole
+    chunk's extraction over a single syntax slip is far more costly than
+    repairing it. A result that cannot be repaired yields empty dicts and a
+    warning, matching the delimiter path's behaviour for malformed output.
+    """
+    maybe_nodes = defaultdict(list)
+    maybe_edges = defaultdict(list)
+
+    try:
+        parsed = json_repair.loads(result)
+    except Exception as e:
+        logger.warning(f"{chunk_key}: failed to parse JSON extraction result: {e}")
+        return dict(maybe_nodes), dict(maybe_edges)
+
+    if not isinstance(parsed, dict):
+        logger.warning(
+            f"{chunk_key}: JSON extraction result is not an object "
+            f"(got {type(parsed).__name__})"
+        )
+        return dict(maybe_nodes), dict(maybe_edges)
+
+    # Accept the documented keys plus the common near-misses a model invents.
+    raw_entities = parsed.get("entities") or parsed.get("entity") or []
+    raw_relations = (
+        parsed.get("relations")
+        or parsed.get("relationships")
+        or parsed.get("relation")
+        or []
+    )
+
+    for item in raw_entities if isinstance(raw_entities, list) else []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("entity_name") or item.get("name") or "").strip()
+        if not name:
+            continue
+        entity_type = str(item.get("entity_type") or "Other").strip() or "Other"
+        description = str(
+            item.get("description") or item.get("entity_description") or ""
+        ).strip()
+        if not description:
+            # An entity with no description contributes no retrievable text.
+            continue
+        # Normalize exactly as the delimiter path does, so the merge stage sees
+        # one record shape regardless of which mode produced it.
+        entity_name = sanitize_and_normalize_extracted_text(
+            name, remove_inner_quotes=True
+        )
+        if not entity_name or not entity_name.strip():
+            continue
+        entity_type = sanitize_and_normalize_extracted_text(
+            entity_type, remove_inner_quotes=True
+        )
+        if not entity_type.strip() or any(
+            char in entity_type for char in ["'", "(", ")", "<", ">", "|", "/", "\\"]
+        ):
+            continue
+        if "," in entity_type:
+            tokens = [t.strip() for t in entity_type.split(",") if t.strip()]
+            if not tokens:
+                continue
+            entity_type = tokens[0]
+        entity_type = entity_type.replace(" ", "").lower()
+
+        entity_description = sanitize_and_normalize_extracted_text(description)
+        if not entity_description.strip():
+            continue
+        maybe_nodes[entity_name].append(
+            {
+                "entity_name": entity_name,
+                "entity_type": entity_type,
+                "description": entity_description,
+                "source_id": chunk_key,
+                "file_path": file_path,
+                "timestamp": timestamp,
+            }
+        )
+
+    for item in raw_relations if isinstance(raw_relations, list) else []:
+        if not isinstance(item, dict):
+            continue
+        src = str(item.get("source_entity") or item.get("source") or "").strip()
+        tgt = str(item.get("target_entity") or item.get("target") or "").strip()
+        if not src or not tgt:
+            continue
+        keywords = item.get("relationship_keywords") or item.get("keywords") or ""
+        if isinstance(keywords, list):
+            keywords = ",".join(str(k).strip() for k in keywords if str(k).strip())
+        description = str(
+            item.get("description") or item.get("relationship_description") or ""
+        ).strip()
+        if not description:
+            # An empty description breaks the merge phase downstream.
+            continue
+        # Run the same cleaning pipeline the delimiter path applies, so both
+        # modes produce identical records for the merge stage.
+        source = sanitize_and_normalize_extracted_text(src, remove_inner_quotes=True)
+        target = sanitize_and_normalize_extracted_text(tgt, remove_inner_quotes=True)
+        edge_description = sanitize_and_normalize_extracted_text(description)
+        if not source or not target or not edge_description.strip():
+            continue
+        edge_keywords = sanitize_and_normalize_extracted_text(
+            str(keywords), remove_inner_quotes=True
+        ).replace("，", ",")
+        maybe_edges[tuple(sorted((source, target)))].append(
+            {
+                "src_id": source,
+                "tgt_id": target,
+                # The merge stage sums weights to rank relations and expects
+                # the key to exist; the delimiter path takes it from a field
+                # the model may append and defaults to 1.0.
+                "weight": 1.0,
+                "description": edge_description,
+                "keywords": edge_keywords,
+                "source_id": chunk_key,
+                "file_path": file_path,
+                "timestamp": timestamp,
+            }
+        )
+
+    return dict(maybe_nodes), dict(maybe_edges)
+
+
+def _looks_like_json_extraction_result(result: str) -> bool:
+    """Whether a cached model response was produced in JSON mode.
+
+    Extraction results are cached across runs, so a cache entry written before
+    JSON mode was enabled (or by the delimiter prompt) must keep being parsed
+    by the delimiter path even when the current configuration says JSON.
+    """
+    stripped = result.lstrip()
+    return stripped.startswith("{") or stripped.startswith("[")
+
+
 async def _process_extraction_result(
     result: str,
     chunk_key: str,
@@ -2867,6 +3010,11 @@ async def extract_entities(
     use_llm_func: callable = global_config["llm_model_func"]
     entity_extract_max_gleaning = global_config["entity_extract_max_gleaning"]
 
+    # JSON mode is opt-in via configuration and falls back per-response: a cache
+    # entry written in the delimiter format must still parse correctly, so the
+    # decision is made on the response text, not on the flag alone.
+    use_json_extraction = bool(global_config.get("entity_extraction_use_json", False))
+
     ordered_chunks = list(chunks.items())
     # add language and example number params to prompt
     language = global_config["addon_params"].get("language", DEFAULT_SUMMARY_LANGUAGE)
@@ -2874,24 +3022,71 @@ async def extract_entities(
         "entity_types", DEFAULT_ENTITY_TYPES
     )
 
-    examples = "\n".join(PROMPTS["entity_extraction_examples"])
+    if use_json_extraction:
+        json_examples = "\n".join(PROMPTS["entity_extraction_json_examples"])
+        context_base = dict(
+            entity_types=", ".join(entity_types),
+            examples=json_examples,
+            language=language,
+        )
+        system_prompt_keys = {
+            "initial": "entity_extraction_json_system_prompt",
+            "continue": "entity_continue_extraction_json_user_prompt",
+            "user": "entity_extraction_json_user_prompt",
+        }
+    else:
+        examples = "\n".join(PROMPTS["entity_extraction_examples"])
 
-    example_context_base = dict(
-        tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
-        completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
-        entity_types=", ".join(entity_types),
-        language=language,
-    )
-    # add example's format
-    examples = examples.format(**example_context_base)
+        example_context_base = dict(
+            tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
+            completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
+            entity_types=", ".join(entity_types),
+            language=language,
+        )
+        # add example's format
+        examples = examples.format(**example_context_base)
 
-    context_base = dict(
-        tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
-        completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
-        entity_types=",".join(entity_types),
-        examples=examples,
-        language=language,
-    )
+        context_base = dict(
+            tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
+            completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
+            entity_types=",".join(entity_types),
+            examples=examples,
+            language=language,
+        )
+        system_prompt_keys = {
+            "initial": "entity_extraction_system_prompt",
+            "continue": "entity_continue_extraction_user_prompt",
+            "user": "entity_extraction_user_prompt",
+        }
+
+    async def _parse_extraction(
+        result: str, chunk_key: str, timestamp: int, file_path: str
+    ) -> tuple[dict, dict]:
+        """Parse one extraction response, choosing the parser by its shape.
+
+        The choice is per-response rather than per-run: cached results survive
+        across configuration changes, so a delimiter-format cache entry must
+        still parse after JSON mode is switched on (and vice versa).
+        """
+        if _looks_like_json_extraction_result(result):
+            return await _process_json_extraction_result(
+                result, chunk_key, timestamp, file_path
+            )
+        return await _process_extraction_result(
+            result,
+            chunk_key,
+            timestamp,
+            file_path,
+            # In JSON mode context_base carries no delimiters; fall back to the
+            # protocol defaults so a stray delimiter-format response (a cache
+            # hit from before the switch) still parses.
+            tuple_delimiter=context_base.get(
+                "tuple_delimiter", PROMPTS["DEFAULT_TUPLE_DELIMITER"]
+            ),
+            completion_delimiter=context_base.get(
+                "completion_delimiter", PROMPTS["DEFAULT_COMPLETION_DELIMITER"]
+            ),
+        )
 
     processed_chunks = 0
     total_chunks = len(ordered_chunks)
@@ -2916,15 +3111,15 @@ async def extract_entities(
 
         # Get initial extraction
         # Format system prompt without input_text for each chunk (enables OpenAI prompt caching across chunks)
-        entity_extraction_system_prompt = PROMPTS[
-            "entity_extraction_system_prompt"
-        ].format(**context_base)
+        entity_extraction_system_prompt = PROMPTS[system_prompt_keys["initial"]].format(
+            **context_base
+        )
         # Format user prompts with input_text for each chunk
-        entity_extraction_user_prompt = PROMPTS["entity_extraction_user_prompt"].format(
+        entity_extraction_user_prompt = PROMPTS[system_prompt_keys["user"]].format(
             **{**context_base, "input_text": content}
         )
         entity_continue_extraction_user_prompt = PROMPTS[
-            "entity_continue_extraction_user_prompt"
+            system_prompt_keys["continue"]
         ].format(**{**context_base, "input_text": content})
 
         final_result, timestamp = await use_llm_func_with_cache(
@@ -2942,13 +3137,8 @@ async def extract_entities(
         )
 
         # Process initial extraction with file path
-        maybe_nodes, maybe_edges = await _process_extraction_result(
-            final_result,
-            chunk_key,
-            timestamp,
-            file_path,
-            tuple_delimiter=context_base["tuple_delimiter"],
-            completion_delimiter=context_base["completion_delimiter"],
+        maybe_nodes, maybe_edges = await _parse_extraction(
+            final_result, chunk_key, timestamp, file_path
         )
 
         # Process additional gleaning results only 1 time when entity_extract_max_gleaning is greater than zero.
@@ -2985,13 +3175,8 @@ async def extract_entities(
                 )
 
                 # Process gleaning result separately with file path
-                glean_nodes, glean_edges = await _process_extraction_result(
-                    glean_result,
-                    chunk_key,
-                    timestamp,
-                    file_path,
-                    tuple_delimiter=context_base["tuple_delimiter"],
-                    completion_delimiter=context_base["completion_delimiter"],
+                glean_nodes, glean_edges = await _parse_extraction(
+                    glean_result, chunk_key, timestamp, file_path
                 )
 
                 # Merge results - compare description lengths to choose better version

@@ -83,14 +83,21 @@ temp_prefix = "__tmp__"
 
 def sanitize_filename(filename: str, input_dir: Path) -> str:
     """
-    Sanitize uploaded filename to prevent Path Traversal attacks.
+    Validate an uploaded filename to prevent path traversal.
+
+    Unlike a sanitizer, this REJECTS an unsafe name instead of rewriting it.
+    Rewriting is silently lossy: "a/../b.pdf" collapses to "ab.pdf" and
+    "report..final.pdf" to "reportfinal.pdf", so the stored name no longer
+    matches what the user uploaded — dedup then compares different documents
+    as equal, and the audit trail shows a file that never existed. A 400 that
+    names the problem is the honest answer.
 
     Args:
         filename: The original filename from the upload
         input_dir: The target input directory
 
     Returns:
-        str: Sanitized filename that is safe to use
+        str: The filename unchanged, when it is safe
 
     Raises:
         HTTPException: If the filename is unsafe or invalid
@@ -99,31 +106,47 @@ def sanitize_filename(filename: str, input_dir: Path) -> str:
     if not filename or not filename.strip():
         raise HTTPException(status_code=400, detail="Filename cannot be empty")
 
-    # Remove path separators and traversal sequences
-    clean_name = filename.replace("/", "").replace("\\", "")
-    clean_name = clean_name.replace("..", "")
-
-    # Remove control characters and null bytes
-    clean_name = "".join(c for c in clean_name if ord(c) >= 32 and c != "\x7f")
-
-    # Remove leading/trailing whitespace and dots
-    clean_name = clean_name.strip().strip(".")
-
-    # Check if anything is left after sanitization
-    if not clean_name:
+    # A path separator means the client sent a path, not a file name. Rejecting
+    # (rather than stripping) also keeps Windows reserved separators like ':' out.
+    if "/" in filename or "\\" in filename or ":" in filename:
         raise HTTPException(
-            status_code=400, detail="Invalid filename after sanitization"
+            status_code=400,
+            detail=(
+                "Invalid filename: must not contain path separators "
+                "('/', '\\\\') or ':'"
+            ),
         )
 
-    # Verify the final path stays within the input directory
+    if filename in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+
+    # Control characters and NUL bytes have no place in a file name and can
+    # truncate the path at the OS layer.
+    if any(ord(c) < 32 or c == "\x7f" for c in filename):
+        raise HTTPException(
+            status_code=400, detail="Invalid filename: contains control characters"
+        )
+
+    # Windows silently strips a trailing dot/space, so "a.pdf " and "a.pdf"
+    # would alias the same file while looking distinct to dedup.
+    if filename != filename.strip() or filename.endswith("."):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Invalid filename: must not begin or end with whitespace "
+                "or end with a dot"
+            ),
+        )
+
+    # Final containment check, defence in depth for anything the rules above miss.
     try:
-        final_path = (input_dir / clean_name).resolve()
+        final_path = (input_dir / filename).resolve()
         if not final_path.is_relative_to(input_dir.resolve()):
             raise HTTPException(status_code=400, detail="Unsafe filename detected")
     except (OSError, ValueError):
         raise HTTPException(status_code=400, detail="Invalid filename")
 
-    return clean_name
+    return filename
 
 
 class ScanResponse(BaseModel):

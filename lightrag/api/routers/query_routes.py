@@ -3,7 +3,9 @@ This module contains all query-related routes for the LightRAG API.
 """
 
 import asyncio
+import hmac
 import json
+import os
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -1598,8 +1600,27 @@ def create_query_routes(
     # 外部知识库模拟接口（测试用）
     # ──────────────────────────────────────────
 
-    # 外部知识库模拟接口的独立 API Key
-    EXT_KB_TEST_API_KEY = "ext-kb-test-sk-2026"
+    # 外部知识库模拟接口的独立 API Key。
+    # 必须由环境变量提供：源码里硬编码的密钥一旦进入镜像就是一则公开凭据，
+    # 而这两个端点会消耗 LLM 额度。未配置时端点直接返回 503，不做"默认放行"。
+    EXT_KB_TEST_API_KEY = (os.getenv("EXT_KB_TEST_API_KEY") or "").strip()
+
+    def _require_ext_kb_key(authorization: Optional[str]) -> None:
+        """校验调用方凭据；未配置密钥时拒绝服务而不是放行。"""
+        if not EXT_KB_TEST_API_KEY:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "External KB test endpoints are disabled. Set "
+                    "EXT_KB_TEST_API_KEY to enable them."
+                ),
+            )
+        if not authorization or not hmac.compare_digest(
+            authorization, f"Bearer {EXT_KB_TEST_API_KEY}"
+        ):
+            raise HTTPException(
+                status_code=401, detail="Unauthorized: invalid or missing API key"
+            )
 
     class ExtRetrievalRequest(BaseModel):
         """检索型请求，与 external_kb_client 发出的格式一致。"""
@@ -1629,10 +1650,7 @@ def create_query_routes(
         默认使用 kb1 知识库。
         """
         # 校验 Bearer Token
-        if not authorization or authorization != f"Bearer {EXT_KB_TEST_API_KEY}":
-            raise HTTPException(
-                status_code=401, detail="Unauthorized: invalid or missing API key"
-            )
+        _require_ext_kb_key(authorization)
 
         param = QueryParam(mode="mix", top_k=req.top_k, chunk_top_k=req.top_k)
         try:
@@ -1671,10 +1689,7 @@ def create_query_routes(
         默认使用 kb1 知识库。
         """
         # 校验 Bearer Token
-        if not authorization or authorization != f"Bearer {EXT_KB_TEST_API_KEY}":
-            raise HTTPException(
-                status_code=401, detail="Unauthorized: invalid or missing API key"
-            )
+        _require_ext_kb_key(authorization)
 
         param = QueryParam(mode="mix", stream=False)
         try:

@@ -274,6 +274,22 @@ def set_verbose_debug(enabled: bool):
 statistic_data = {"llm_call": 0, "llm_cache": 0, "embed_call": 0}
 
 
+def safe_log_value(value: str, max_length: int = 200) -> str:
+    """Make a caller-supplied value safe to embed in a log line.
+
+    Replaces non-printable characters -- notably CR/LF, which could otherwise
+    be used to forge extra log lines (log injection) -- with '?' and truncates
+    over-long values. Only the *logged* form is sanitized; the caller keeps the
+    original value for its own logic.
+    """
+    # Truncate BEFORE the per-character pass: the value can be as large as a
+    # request body, and the replacement is one-for-one, so the result is the same.
+    sanitized = "".join(ch if ch.isprintable() else "?" for ch in value[:max_length])
+    if len(value) > max_length:
+        sanitized += "…(truncated)"
+    return sanitized
+
+
 class LightragPathFilter(logging.Filter):
     """Filter for lightrag logger to filter out frequent path access logs"""
 
@@ -1121,10 +1137,74 @@ def wrap_embedding_func_with_attrs(**kwargs):
 
 
 def load_json(file_name):
+    """Read a JSON file, treating an unreadable/empty one as absent.
+
+    An empty file is what a crash mid-write leaves behind on backends that
+    still write in place, and on Windows an antivirus or indexer can
+    momentarily hold the file open. Raising JSONDecodeError for either would
+    make the whole storage namespace — and therefore the knowledge base —
+    fail to load, so an empty or whitespace-only file is reported as missing
+    (``None``), which every caller already handles as "nothing stored yet".
+    Genuinely malformed content still raises, because silently discarding it
+    would hide corruption.
+    """
     if not os.path.exists(file_name):
         return None
     with open(file_name, encoding="utf-8-sig") as f:
-        return json.load(f)
+        content = f.read()
+    if not content.strip():
+        return None
+    return json.loads(content)
+
+
+def validate_workspace(workspace: str) -> str:
+    """Validate a workspace name used to build per-workspace directories.
+
+    File-based storages place their data in a subdirectory named after the
+    workspace under ``working_dir`` (``os.path.join(working_dir, workspace)``).
+    To prevent path traversal, the workspace must be a single path component:
+    it may not contain a path separator nor be a relative path reference.
+
+    Unlike a sanitizing approach, this validator does NOT rewrite the name.
+    Legitimate names containing dots (e.g. ``"v1.0"``) are accepted unchanged,
+    while unsafe names are rejected so the caller fails fast instead of
+    silently reading or writing outside the intended directory.
+
+    Args:
+        workspace: Workspace name from configuration, an API request, or an
+            environment variable.
+
+    Returns:
+        The workspace name unchanged when it is valid.
+
+    Raises:
+        ValueError: If the workspace is empty, is ``"."`` or ``".."``, or
+            contains ``/``, ``\\``, a NUL, or a Windows drive/UNC prefix.
+    """
+    if not workspace:
+        raise ValueError("Invalid workspace name: must not be empty")
+    if "\x00" in workspace:
+        raise ValueError(
+            f"Invalid workspace name {workspace!r}: must not contain NUL bytes"
+        )
+    if "/" in workspace or "\\" in workspace or workspace in (".", ".."):
+        raise ValueError(
+            f"Invalid workspace name {workspace!r}: must not contain path "
+            "separators ('/', '\\\\') or be a relative path reference ('.', '..')"
+        )
+    # Windows resolves these to a drive root regardless of the join, and a
+    # trailing dot/space is silently stripped by the filesystem, which would
+    # let "kb." and "kb" alias the same directory.
+    if re.match(r"^[A-Za-z]:", workspace):
+        raise ValueError(
+            f"Invalid workspace name {workspace!r}: must not carry a drive prefix"
+        )
+    if workspace != workspace.strip() or workspace.endswith("."):
+        raise ValueError(
+            f"Invalid workspace name {workspace!r}: must not begin or end with "
+            "whitespace or end with a dot"
+        )
+    return workspace
 
 
 def _sanitize_string_for_json(text: str) -> str:
@@ -1229,21 +1309,37 @@ def write_json(json_obj, file_name):
         bool: True if sanitization was applied (caller should reload data),
               False if direct write succeeded (no reload needed)
     """
-    try:
-        # Strategy 1: Fast path - try direct serialization
-        with open(file_name, "w", encoding="utf-8") as f:
-            json.dump(json_obj, f, indent=2, ensure_ascii=False)
-        return False  # No sanitization needed, no reload required
+    from lightrag.file_atomic import atomic_write
 
-    except (UnicodeEncodeError, UnicodeDecodeError) as e:
-        logger.debug(f"Direct JSON write failed, using sanitizing encoder: {e}")
+    sanitized = False
 
-    # Strategy 2: Use custom encoder (sanitizes during serialization, zero memory copy)
-    with open(file_name, "w", encoding="utf-8") as f:
-        json.dump(json_obj, f, indent=2, ensure_ascii=False, cls=SanitizingJSONEncoder)
+    def _do_write(tmp_path: str) -> None:
+        nonlocal sanitized
+        try:
+            # Strategy 1: Fast path - try direct serialization
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(json_obj, f, indent=2, ensure_ascii=False)
+        except (UnicodeEncodeError, UnicodeDecodeError) as e:
+            logger.debug(f"Direct JSON write failed, using sanitizing encoder: {e}")
+            # Strategy 2: Sanitizing encoder (zero-copy). Reusing the same tmp
+            # path keeps the publish a single rename even on the slow path.
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    json_obj,
+                    f,
+                    indent=2,
+                    ensure_ascii=False,
+                    cls=SanitizingJSONEncoder,
+                )
+            sanitized = True
 
-    logger.info(f"JSON sanitization applied during write: {file_name}")
-    return True  # Sanitization applied, reload recommended
+    # A crash mid-write must leave the previous snapshot readable, not a
+    # truncated JSON file that load_json cannot parse.
+    atomic_write(file_name, _do_write)
+
+    if sanitized:
+        logger.info(f"JSON sanitization applied during write: {file_name}")
+    return sanitized  # Sanitization applied, reload recommended
 
 
 class TokenizerInterface(Protocol):

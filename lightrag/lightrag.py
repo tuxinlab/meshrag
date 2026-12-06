@@ -9,6 +9,7 @@ import time
 import warnings
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
+from contextlib import asynccontextmanager
 from functools import partial
 from typing import (
     Any,
@@ -302,6 +303,17 @@ class LightRAG:
     )
     """Maximum number of entity extraction attempts for ambiguous content."""
 
+    entity_extraction_use_json: bool = field(
+        default=get_env_value("ENTITY_EXTRACTION_USE_JSON", False, bool)
+    )
+    """Ask the model for a JSON object instead of the delimiter protocol.
+
+    Rhetorically weaker and open-source models drop fields in the delimiter
+    format far more often than in JSON, and JSON keeps nesting intact. Off by
+    default so existing deployments keep byte-identical prompts; only the
+    response format changes, and either format parses regardless of this flag.
+    """
+
     max_extract_input_tokens: int = field(
         default=get_env_value(
             "MAX_EXTRACT_INPUT_TOKENS", DEFAULT_MAX_EXTRACT_INPUT_TOKENS, int
@@ -565,6 +577,17 @@ class LightRAG:
             delattr(self, "log_file_path")
 
         initialize_share_data()
+
+        # Reject a workspace that would escape ``working_dir`` before any
+        # storage constructor joins it into a path. Every backend builds
+        # ``os.path.join(working_dir, workspace)`` and ``drop_storages``
+        # rmtree's the result, so an unchecked name ("..", "../..", a drive
+        # prefix) would let a caller create or delete directories anywhere the
+        # server process can reach.
+        if self.workspace:
+            from lightrag.utils import validate_workspace
+
+            validate_workspace(self.workspace)
 
         if not os.path.exists(self.working_dir):
             logger.info(f"Creating working directory {self.working_dir}")
@@ -2810,6 +2833,16 @@ class LightRAG:
         custom_kg: dict[str, Any],
         full_doc_id: str = None,
     ) -> None:
+        # Same single-writer gate as the other admin graph writers: this path
+        # also mutates the graph outside the ingestion pipeline.
+        async with self._admin_write_gate("ainsert_custom_kg"):
+            await self._ainsert_custom_kg_locked(custom_kg, full_doc_id)
+
+    async def _ainsert_custom_kg_locked(
+        self,
+        custom_kg: dict[str, Any],
+        full_doc_id: str = None,
+    ) -> None:
         update_storage = False
         try:
             # Insert chunks into vector storage
@@ -4265,6 +4298,72 @@ class LightRAG:
                     pipeline_status["history_messages"].append(completion_msg)
                     logger.info(completion_msg)
 
+    def _admin_write_gate_required(self) -> bool:
+        """Whether admin graph writes need serialization on this instance.
+
+        True only for a graph backend that keeps the whole graph in process
+        memory and commits it as one unit (``requires_single_writer``, i.e.
+        NetworkXStorage). Such a backend loses in-memory mutations whenever a
+        peer commit triggers a reload, so an admin write and the ingestion
+        pipeline must not overlap. Server-backed stores have row/transaction
+        level concurrency of their own and need no gate.
+        """
+        graph = getattr(self, "chunk_entity_relation_graph", None)
+        return bool(getattr(graph, "requires_single_writer", False))
+
+    @asynccontextmanager
+    async def _admin_write_gate(self, operation: str):
+        """Serialize an admin graph write against its peers and the pipeline.
+
+        Wraps the body of every public admin graph writer. A no-op unless
+        ``_admin_write_gate_required()``.
+
+        The failure this prevents (upstream #3899): the pipeline merges a batch
+        into the in-memory graph and commits at the end; an admin edit that
+        commits in between makes the pipeline's next read reload from disk,
+        silently dropping the merge it had already applied — leaving documents
+        PROCESSED with entities missing. Two concurrent admin writes have the
+        same shape.
+
+        Lock order is ``admin lock`` then ``pipeline busy``, matching the rest of
+        the codebase, and the admin lock is released by the context manager even
+        on cancellation so a cancelled request cannot wedge the pipeline.
+        """
+        if not self._admin_write_gate_required():
+            yield
+            return
+
+        from lightrag.kg.shared_storage import (
+            get_namespace_lock,
+        )
+
+        admin_lock = get_namespace_lock("graph_admin_write", workspace=self.workspace)
+
+        async with admin_lock:
+            logger.debug(
+                f"[{self.workspace}] Admin graph write '{operation}' holds the "
+                f"single-writer gate"
+            )
+            try:
+                yield
+            except BaseException:
+                # The operation died without publishing. Its in-memory mutations
+                # are unowned, so refuse to let a later commit publish them.
+                discard = getattr(
+                    self.chunk_entity_relation_graph,
+                    "discard_uncommitted_mutations",
+                    None,
+                )
+                if discard is not None:
+                    try:
+                        discard(f"cancellation during {operation}")
+                    except Exception as discard_error:  # pragma: no cover - defensive
+                        logger.warning(
+                            f"[{self.workspace}] Failed to discard uncommitted "
+                            f"graph mutations after {operation}: {discard_error}"
+                        )
+                raise
+
     async def adelete_by_entity(self, entity_name: str) -> DeletionResult:
         """Asynchronously delete an entity and all its relationships.
 
@@ -4276,12 +4375,13 @@ class LightRAG:
         """
         from lightrag.utils_graph import adelete_by_entity
 
-        return await adelete_by_entity(
-            self.chunk_entity_relation_graph,
-            self.entities_vdb,
-            self.relationships_vdb,
-            entity_name,
-        )
+        async with self._admin_write_gate("adelete_by_entity"):
+            return await adelete_by_entity(
+                self.chunk_entity_relation_graph,
+                self.entities_vdb,
+                self.relationships_vdb,
+                entity_name,
+            )
 
     def delete_by_entity(self, entity_name: str) -> DeletionResult:
         """Synchronously delete an entity and all its relationships.
@@ -4309,12 +4409,13 @@ class LightRAG:
         """
         from lightrag.utils_graph import adelete_by_relation
 
-        return await adelete_by_relation(
-            self.chunk_entity_relation_graph,
-            self.relationships_vdb,
-            source_entity,
-            target_entity,
-        )
+        async with self._admin_write_gate("adelete_by_relation"):
+            return await adelete_by_relation(
+                self.chunk_entity_relation_graph,
+                self.relationships_vdb,
+                source_entity,
+                target_entity,
+            )
 
     def delete_by_relation(
         self, source_entity: str, target_entity: str
@@ -4404,17 +4505,18 @@ class LightRAG:
         """
         from lightrag.utils_graph import aedit_entity
 
-        return await aedit_entity(
-            self.chunk_entity_relation_graph,
-            self.entities_vdb,
-            self.relationships_vdb,
-            entity_name,
-            updated_data,
-            allow_rename,
-            allow_merge,
-            self.entity_chunks,
-            self.relation_chunks,
-        )
+        async with self._admin_write_gate("aedit_entity"):
+            return await aedit_entity(
+                self.chunk_entity_relation_graph,
+                self.entities_vdb,
+                self.relationships_vdb,
+                entity_name,
+                updated_data,
+                allow_rename,
+                allow_merge,
+                self.entity_chunks,
+                self.relation_chunks,
+            )
 
     def edit_entity(
         self,
@@ -4446,15 +4548,16 @@ class LightRAG:
         """
         from lightrag.utils_graph import aedit_relation
 
-        return await aedit_relation(
-            self.chunk_entity_relation_graph,
-            self.entities_vdb,
-            self.relationships_vdb,
-            source_entity,
-            target_entity,
-            updated_data,
-            self.relation_chunks,
-        )
+        async with self._admin_write_gate("aedit_relation"):
+            return await aedit_relation(
+                self.chunk_entity_relation_graph,
+                self.entities_vdb,
+                self.relationships_vdb,
+                source_entity,
+                target_entity,
+                updated_data,
+                self.relation_chunks,
+            )
 
     def edit_relation(
         self, source_entity: str, target_entity: str, updated_data: dict[str, Any]
@@ -4480,13 +4583,14 @@ class LightRAG:
         """
         from lightrag.utils_graph import acreate_entity
 
-        return await acreate_entity(
-            self.chunk_entity_relation_graph,
-            self.entities_vdb,
-            self.relationships_vdb,
-            entity_name,
-            entity_data,
-        )
+        async with self._admin_write_gate("acreate_entity"):
+            return await acreate_entity(
+                self.chunk_entity_relation_graph,
+                self.entities_vdb,
+                self.relationships_vdb,
+                entity_name,
+                entity_data,
+            )
 
     def create_entity(
         self, entity_name: str, entity_data: dict[str, Any]
@@ -4511,14 +4615,15 @@ class LightRAG:
         """
         from lightrag.utils_graph import acreate_relation
 
-        return await acreate_relation(
-            self.chunk_entity_relation_graph,
-            self.entities_vdb,
-            self.relationships_vdb,
-            source_entity,
-            target_entity,
-            relation_data,
-        )
+        async with self._admin_write_gate("acreate_relation"):
+            return await acreate_relation(
+                self.chunk_entity_relation_graph,
+                self.entities_vdb,
+                self.relationships_vdb,
+                source_entity,
+                target_entity,
+                relation_data,
+            )
 
     def create_relation(
         self, source_entity: str, target_entity: str, relation_data: dict[str, Any]
@@ -4557,17 +4662,18 @@ class LightRAG:
         """
         from lightrag.utils_graph import amerge_entities
 
-        return await amerge_entities(
-            self.chunk_entity_relation_graph,
-            self.entities_vdb,
-            self.relationships_vdb,
-            source_entities,
-            target_entity,
-            merge_strategy,
-            target_entity_data,
-            self.entity_chunks,
-            self.relation_chunks,
-        )
+        async with self._admin_write_gate("amerge_entities"):
+            return await amerge_entities(
+                self.chunk_entity_relation_graph,
+                self.entities_vdb,
+                self.relationships_vdb,
+                source_entities,
+                target_entity,
+                merge_strategy,
+                target_entity_data,
+                self.entity_chunks,
+                self.relation_chunks,
+            )
 
     def merge_entities(
         self,
