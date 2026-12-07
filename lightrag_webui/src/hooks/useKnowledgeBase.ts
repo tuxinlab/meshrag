@@ -38,11 +38,21 @@ const resetKbScopedViews = () => {
 /** Knowledge-base context operations shared by the header switcher and the manager page. */
 export function useKnowledgeBase() {
   const refreshKnowledgeBases = useCallback(async (): Promise<string[]> => {
-    const response = await listKnowledgeBases()
-    const settings = useSettingsStore.getState()
-    settings.setAvailableKbIds(response.knowledge_bases)
-    settings.setDefaultKbId(response.default_kb ?? response.knowledge_bases[0] ?? null)
-    return response.knowledge_bases
+    try {
+      const response = await listKnowledgeBases()
+      const settings = useSettingsStore.getState()
+      settings.setAvailableKbIds(response.knowledge_bases)
+      settings.setDefaultKbId(response.default_kb ?? response.knowledge_bases[0] ?? null)
+      return response.knowledge_bases
+    } catch (error) {
+      // This runs fire-and-forget from several call sites (`void refresh…`), so
+      // an unhandled rejection here surfaces as a console error and leaves the
+      // KB list stale. /knowledge_bases requires credentials, so a 401/403 is a
+      // normal outcome when the key is missing or wrong — keep the previous
+      // list rather than throwing, and let the auth interceptor handle sign-in.
+      console.error('Failed to refresh knowledge bases:', error)
+      return []
+    }
   }, [])
 
   const refreshKnowledgeBaseStats = useCallback(
