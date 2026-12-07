@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import Button from '@/components/ui/Button'
-import { cn, errorMessage } from '@/lib/utils'
+import { cn, errorMessage, queryWeight } from '@/lib/utils'
 import { queryData } from '@/api/lightrag'
 import type { QueryDataResponse } from '@/api/lightrag'
 import { useSettingsStore } from '@/stores/settings'
@@ -36,7 +36,9 @@ export default function RetrievalDataSection({
 
   const handleFetch = useCallback(async () => {
     const query = getInputQuery().trim()
-    if (query.length < 3) {
+    // Same weighted minimum as the main submit path and the server: a raw
+    // length check rejects a two-character CJK word and accepts whitespace.
+    if (queryWeight(query) < 3) {
       setError(t('retrievePanel.retrieval.queryTooShort', { defaultValue: 'Query is too short' }))
       return
     }
@@ -61,6 +63,16 @@ export default function RetrievalDataSection({
     const items = result?.data?.[key]
     return { key, total: Array.isArray(items) ? items.length : 0 }
   })
+
+  // `/query/data` returns chunks with their section path when the knowledge base
+  // was ingested with heading-aware chunking. Showing them here is the only
+  // place the operator can see which part of a document a hit came from.
+  const hitChunks = (Array.isArray(result?.data?.chunks) ? result.data.chunks : []) as Array<{
+    reference_id?: string
+    file_path?: string
+    content?: string
+    content_headings?: string
+  }>
 
   const keywords = result?.metadata?.keywords as
     | { high_level?: string[]; low_level?: string[] }
@@ -117,6 +129,41 @@ export default function RetrievalDataSection({
                   {keywords.low_level.join(', ')}
                 </span>
               )}
+            </div>
+          )}
+
+          {!!hitChunks.length && (
+            <div className="flex flex-col gap-1">
+              <span className="text-muted-foreground text-[11px] font-medium">
+                {t('retrievePanel.retrieval.hitChunks', { defaultValue: 'Hit chunks' })}
+              </span>
+              <ul className="flex max-h-56 flex-col gap-1 overflow-auto">
+                {hitChunks.map((chunk, index) => (
+                  <li
+                    key={`${chunk.reference_id ?? index}-${index}`}
+                    className="border-border/60 rounded border p-1.5 text-[10px] leading-snug"
+                  >
+                    <div className="text-muted-foreground flex flex-wrap gap-x-2">
+                      {chunk.reference_id && (
+                        <span className="font-mono">[{chunk.reference_id}]</span>
+                      )}
+                      {chunk.file_path && (
+                        <span className="truncate">{chunk.file_path}</span>
+                      )}
+                    </div>
+                    {/* The section path recorded at chunking time. Only present
+                        for heading-aware chunking (strategy P). */}
+                    {chunk.content_headings && (
+                      <div className="text-primary/80 mt-0.5 break-words">
+                        § {chunk.content_headings}
+                      </div>
+                    )}
+                    <div className="text-foreground/80 mt-0.5 line-clamp-3 break-words">
+                      {chunk.content}
+                    </div>
+                  </li>
+                ))}
+              </ul>
             </div>
           )}
 

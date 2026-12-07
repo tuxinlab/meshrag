@@ -129,11 +129,28 @@ def entity_records(prompt: str) -> str:
 
 
 def completion_for(prompt: str) -> str:
+    """Route a chat request to the right canned response.
+
+    The order matters. The answer-generation prompt also mentions "entities" and
+    "relationships" (it describes the knowledge-graph context), so a keyword
+    match on those words sent RAG answers back as raw extraction records. Match
+    the extraction prompt by its own structure instead: it is a ``---Task---``
+    asking to *extract* from the input text.
+    """
     lowered = prompt.lower()
+
+    # 1. Keyword extraction: asks for the two keyword lists.
     if "high_level_keywords" in lowered or "关键词" in prompt:
         return json.dumps(keywords_payload(prompt), ensure_ascii=False)
-    if "entity" in lowered and ("relation" in lowered or "relationship" in lowered):
+
+    # 2. Entity/relation extraction: an explicit extract task over input text.
+    is_extraction = "extract entities and relationships" in lowered or (
+        "---input text---" in lowered and "entity_name" in lowered
+    )
+    if is_extraction:
         return entity_records(prompt)
+
+    # 3. Everything else (RAG answer generation, summaries, VLM captions).
     return "根据提供的上下文，这是一个基于知识图谱的回答。"
 
 
@@ -235,6 +252,54 @@ class Handler(BaseHTTPRequestHandler):
             prompt = "\n".join(text_chunks)
             if image_parts:
                 observed_image_parts.append(image_parts)
+
+            content = completion_for(prompt)
+
+            # Streaming: emit OpenAI-style SSE chunks. Without this the server's
+            # streaming path receives no deltas and the answer is lost, which
+            # looks like a product bug rather than a stub limitation.
+            if body.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                model_name = body.get("model", "stub")
+                # Split into a few deltas so the client sees progressive output.
+                step = max(1, len(content) // 3)
+                pieces = [content[i : i + step] for i in range(0, len(content), step)]
+                for piece in pieces:
+                    frame = {
+                        "id": "stub-1",
+                        "object": "chat.completion.chunk",
+                        "created": 0,
+                        "model": model_name,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": piece},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                    self.wfile.write(
+                        f"data: {json.dumps(frame, ensure_ascii=False)}\n\n".encode()
+                    )
+                    self.wfile.flush()
+                done = {
+                    "id": "stub-1",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": model_name,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                self.wfile.write(
+                    f"data: {json.dumps(done, ensure_ascii=False)}\n\n".encode()
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
             self._send(
                 200,
                 {
@@ -247,7 +312,7 @@ class Handler(BaseHTTPRequestHandler):
                             "index": 0,
                             "message": {
                                 "role": "assistant",
-                                "content": completion_for(prompt),
+                                "content": content,
                             },
                             "finish_reason": "stop",
                         }
