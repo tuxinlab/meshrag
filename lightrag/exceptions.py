@@ -118,6 +118,26 @@ class GraphWriteBusyError(RuntimeError):
     """
 
 
+class IndexFlushError(RuntimeError):
+    """A storage backend did not make a commit durable.
+
+    ``index_done_callback`` reports that in two ways: by raising, or by
+    returning ``False`` when it declined the commit (another process
+    published first, or a recovery reload is still owed). Both mean the
+    mutations the commit was supposed to publish are not on disk, so the
+    caller must not report success: a document must not stay PROCESSED, and
+    an admin write must not answer 200.
+
+    Carries the storage class name and namespace so the failure names the
+    store; the underlying error is kept as ``__cause__``.
+    """
+
+    def __init__(self, storage_name: str, namespace: str, cause: BaseException):
+        self.storage_name = storage_name
+        self.namespace = namespace
+        super().__init__(f"{storage_name}[{namespace}] index flush failed: {cause}")
+
+
 class EmptyTruncatedResponseError(RuntimeError):
     """A token-limit-truncated LLM response that carried nothing usable.
 

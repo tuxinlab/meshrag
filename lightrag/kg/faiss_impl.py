@@ -12,6 +12,7 @@ from lightrag.base import BaseVectorStorage
 from .shared_storage import (
     get_namespace_lock,
     get_update_flag,
+    release_update_flag,
     set_all_update_flags,
 )
 
@@ -59,6 +60,27 @@ class FaissVectorDBStorage(BaseVectorStorage):
         # Embedding dimension (e.g. 768) must match your embedding function
         self._dim = self.embedding_func.embedding_dim
 
+        # A single pair of files carries no model information in its NAME, so
+        # two models with the same dimension would silently share this index.
+        # The marker lives in the metadata file (never as a vector record,
+        # which would enter the index and be returned by a search). Absent
+        # means the index predates the marker: adopt, do not refuse.
+        from lightrag.kg.vector_space import check_marker, warn_if_marker_absent
+
+        marker = self._read_stored_marker()
+        check_marker(
+            marker,
+            self.embedding_func,
+            container=self._faiss_index_file,
+            workspace=self.workspace,
+        )
+        warn_if_marker_absent(
+            marker,
+            self.embedding_func,
+            container=self._faiss_index_file,
+            workspace=self.workspace,
+        )
+
         # Create an empty Faiss index for inner product (useful for normalized vectors = cosine similarity).
         # If you have a large number of vectors, you might want IVF or other indexes.
         # For demonstration, we use a simple IndexFlatIP.
@@ -69,6 +91,30 @@ class FaissVectorDBStorage(BaseVectorStorage):
 
         self._load_faiss_index()
 
+    @staticmethod
+    def _marker_fields() -> set[str]:
+        from lightrag.kg.vector_space import VECTOR_SPACE_DIM_KEY, VECTOR_SPACE_MODEL_KEY
+
+        return {VECTOR_SPACE_MODEL_KEY, VECTOR_SPACE_DIM_KEY}
+
+    def _read_stored_marker(self) -> dict[str, Any] | None:
+        """The embedding-space marker recorded with this index, if any."""
+        import json
+
+        if not os.path.exists(self._meta_file):
+            return None
+        try:
+            with open(self._meta_file, encoding="utf-8") as f:
+                payload = json.load(f)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        marker = {
+            key: payload[key] for key in self._marker_fields() if key in payload
+        }
+        return marker or None
+
     async def initialize(self):
         """Initialize storage data"""
         # Get the update flag for cross-process update notification
@@ -78,6 +124,18 @@ class FaissVectorDBStorage(BaseVectorStorage):
         # Get the storage lock for use in other methods
         self._storage_lock = get_namespace_lock(
             self.namespace, workspace=self.workspace
+        )
+
+
+    async def finalize(self):
+        """Release this instance's update flag from process-wide state.
+
+        The flag is registered when the storage initializes and was never
+        unregistered, so each knowledge base opened and then evicted or
+        deleted left one behind for the life of the process.
+        """
+        await release_update_flag(
+            self.namespace, self.storage_updated, workspace=self.workspace
         )
 
     async def _get_index(self):
@@ -357,6 +415,12 @@ class FaissVectorDBStorage(BaseVectorStorage):
             filtered_meta = {k: v for k, v in meta.items() if k != "__vector__"}
             serializable_dict[str(fid)] = filtered_meta
 
+        # The embedding-space marker rides in the metadata file: one file has
+        # no room for it, and it must not become a vector record.
+        from lightrag.kg.vector_space import build_marker
+
+        serializable_dict.update(build_marker(self.embedding_func))
+
         # Atomic write: write to temp file first, then rename to reduce
         # mismatch risk between index and meta files on crash.
         tmp_meta_file = self._meta_file + ".tmp"
@@ -394,6 +458,15 @@ class FaissVectorDBStorage(BaseVectorStorage):
             # Load metadata
             with open(self._meta_file, "r", encoding="utf-8") as f:
                 stored_dict = json.load(f)
+
+            # The embedding-space marker shares the file; its keys are names,
+            # not vector ids.
+            marker_keys = self._marker_fields()
+            stored_dict = {
+                fid_str: meta
+                for fid_str, meta in stored_dict.items()
+                if fid_str not in marker_keys
+            }
 
             # Convert string keys back to int and reconstruct vectors from index
             self._id_to_meta = {}

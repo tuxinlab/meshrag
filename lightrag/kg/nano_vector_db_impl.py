@@ -18,6 +18,7 @@ from nano_vectordb import NanoVectorDB
 from .shared_storage import (
     get_namespace_lock,
     get_update_flag,
+    release_update_flag,
     set_all_update_flags,
 )
 
@@ -131,6 +132,18 @@ class NanoVectorDBStorage(BaseVectorStorage):
             self.namespace, workspace=self.workspace
         )
 
+
+    async def finalize(self):
+        """Release this instance's update flag from process-wide state.
+
+        The flag is registered when the storage initializes and was never
+        unregistered, so each knowledge base opened and then evicted or
+        deleted left one behind for the life of the process.
+        """
+        await release_update_flag(
+            self.namespace, self.storage_updated, workspace=self.workspace
+        )
+
     async def _get_client(self):
         """Check if the storage should be reloaded"""
         # Acquire lock to prevent concurrent read and write
@@ -191,6 +204,11 @@ class NanoVectorDBStorage(BaseVectorStorage):
                 d["__vector__"] = embeddings[i]
             client = await self._get_client()
             results = client.upsert(datas=list_data)
+            # A fresh upsert supersedes a queued deletion of the same id.
+            # Ingestion rewrites every relationship as delete-then-upsert of
+            # one id, so without this the commit removed the row the upsert
+            # had just written -- every relationship vector, every batch.
+            self._pending_deletes.difference_update(data.keys())
             return results
         else:
             # sometimes the embedding is not returned correctly. just log it.
@@ -338,11 +356,11 @@ class NanoVectorDBStorage(BaseVectorStorage):
                     self.embedding_func.embedding_dim,
                     storage_file=self._client_file_name,
                 )
-                # The reloaded file is the authority; any ids still queued were
-                # either already absent from it or belong to a batch this
-                # process never published. Re-applying them would delete rows
-                # another writer has since legitimately re-added.
-                self._pending_deletes.clear()
+                # The reloaded file replaces rows this process upserted since
+                # its last load, so this is a declined commit (False), not a
+                # success. The queued deletions are kept: a deletion is a
+                # request about an id, it stays hidden from reads, and the
+                # next commit applies it on top of the reloaded rows.
                 # Reset update flag
                 self.storage_updated.value = False
                 return False  # Return error

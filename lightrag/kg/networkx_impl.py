@@ -11,6 +11,7 @@ import networkx as nx
 from .shared_storage import (
     get_namespace_lock,
     get_update_flag,
+    release_update_flag,
     set_all_update_flags,
 )
 
@@ -101,6 +102,18 @@ class NetworkXStorage(BaseGraphStorage):
         # Get the storage lock for use in other methods
         self._storage_lock = get_namespace_lock(
             self.namespace, workspace=self.workspace
+        )
+
+
+    async def finalize(self):
+        """Release this instance's update flag from process-wide state.
+
+        The flag is registered when the storage initializes and was never
+        unregistered, so each knowledge base opened and then evicted or
+        deleted left one behind for the life of the process.
+        """
+        await release_update_flag(
+            self.namespace, self.storage_updated, workspace=self.workspace
         )
 
     async def _get_graph(self):

@@ -26,7 +26,8 @@ from lightrag.utils import EmbeddingFunc
 
 
 def _embedding_func(dim: int = 8, model: str | None = "test-model"):
-    async def _embed(texts):
+    async def _embed(texts, **_):
+        # Query-time calls pass a scheduling priority; ignore it.
         return np.ones((len(texts), dim), dtype=np.float32)
 
     return EmbeddingFunc(
@@ -298,6 +299,155 @@ class TestNanoDeferredDeletes:
 
         asyncio.run(run())
 
+    def test_upsert_supersedes_a_queued_delete(self):
+        """Ingestion rewrites a relationship as delete-then-upsert of one id.
+
+        The commit used to apply the queued delete on top of the row the
+        upsert had just written, so with NanoVectorDB every relationship
+        vector was erased at the end of a batch: a knowledge base with 114
+        edges came out of ingestion with 5 of them, the manually created ones.
+        """
+        from lightrag.kg.nano_vector_db_impl import NanoVectorDBStorage
+        from lightrag.kg.shared_storage import initialize_share_data
+
+        initialize_share_data()
+
+        async def run():
+            d = tempfile.mkdtemp()
+            cfg = {
+                "working_dir": d,
+                "embedding_batch_num": 16,
+                "vector_db_storage_cls_kwargs": {"cosine_better_than_threshold": 0.0},
+            }
+            st = NanoVectorDBStorage(
+                namespace="relationships",
+                global_config=cfg,
+                embedding_func=_embedding_func(8, "m"),
+                workspace="w",
+            )
+            # LightRAG sets this on its vector storages; a bare one keeps no
+            # metadata column at all.
+            st.meta_fields = {"content"}
+            await st.initialize()
+            data = {f"r{i}": {"content": f"c{i}"} for i in range(3)}
+            await st.upsert(data)
+            await st.index_done_callback()
+
+            # What _merge_edges_then_upsert does for every relationship,
+            # whether the edge is new or already in the graph.
+            await st.delete(["r1"])
+            await st.upsert({"r1": {"content": "rewritten"}})
+            assert (await st.get_by_id("r1"))["content"] == "rewritten"
+
+            assert await st.index_done_callback() is True
+            assert st._pending_deletes == set()
+            assert (await st.get_by_id("r1"))["content"] == "rewritten"
+            # ...and retrieval finds the rewritten row next to the others.
+            hits = await st.query("anything", top_k=10)
+            assert sorted(h["id"] for h in hits) == ["r0", "r1", "r2"], hits
+
+            # And it is the rewritten row that reached the file.
+            reloaded = NanoVectorDBStorage(
+                namespace="relationships",
+                global_config=cfg,
+                embedding_func=_embedding_func(8, "m"),
+                workspace="w",
+            )
+            reloaded.meta_fields = {"content"}
+            await reloaded.initialize()
+            assert (await reloaded.get_by_id("r1"))["content"] == "rewritten"
+
+            # A delete that is not followed by an upsert still lands.
+            await reloaded.delete(["r1"])
+            assert await reloaded.index_done_callback() is True
+            assert (await reloaded.get_by_id("r1")) is None
+
+        asyncio.run(run())
+
+    def test_relationships_keep_their_vectors_through_ingestion(self, tmp_path):
+        """The ingestion path end to end: new edge, then the same edge merged.
+
+        Drives ``_merge_edges_then_upsert`` exactly as the pipeline does and
+        commits, then reads the vector store back the way retrieval does.
+        """
+        from lightrag import operate
+        from lightrag.kg.shared_storage import initialize_share_data
+        from lightrag.utils import compute_mdhash_id
+
+        initialize_share_data()
+
+        async def run():
+            rag = TestAdminWriteGateWaitsForPipeline._rag(
+                tmp_path, workspace="rel-vectors"
+            )
+            await rag.initialize_storages()
+            try:
+                graph, ent_vdb, rel_vdb = (
+                    rag.chunk_entity_relation_graph,
+                    rag.entities_vdb,
+                    rag.relationships_vdb,
+                )
+                for name in ("甲", "乙", "丙"):
+                    await graph.upsert_node(
+                        name,
+                        node_data={
+                            "entity_id": name,
+                            "entity_type": "概念",
+                            "description": f"实体{name}",
+                            "source_id": "chunk-1",
+                            "file_path": "f.txt",
+                        },
+                    )
+
+                async def write_edge(src, tgt, description):
+                    await operate._merge_edges_then_upsert(
+                        src,
+                        tgt,
+                        [
+                            {
+                                "description": description,
+                                "keywords": "相关",
+                                "weight": 1.0,
+                                "source_id": "chunk-1",
+                                "file_path": "f.txt",
+                            }
+                        ],
+                        graph,
+                        rel_vdb,
+                        ent_vdb,
+                        rag._build_global_config(),
+                    )
+
+                await write_edge("甲", "乙", "甲与乙相关")
+                await write_edge("甲", "丙", "甲与丙相关")
+                # The second document merges into an edge that already exists.
+                await write_edge("甲", "乙", "甲与乙再次相关")
+                assert len(await graph.get_all_edges()) == 2
+                await rag._insert_done()
+
+                # The stored row keeps the relation's content (keywords,
+                # endpoints and description), which is what it is found by.
+                for src, tgt, text in (("甲", "乙", "再次相关"), ("甲", "丙", "甲与丙相关")):
+                    a, b = sorted((src, tgt))
+                    rel_id = compute_mdhash_id(a + b, prefix="rel-")
+                    row = await rel_vdb.get_by_id(rel_id)
+                    assert row is not None, f"{src}~{tgt} lost its vector"
+                    assert text in row["content"], row
+                hits = await rel_vdb.query("相关", top_k=10)
+                assert len(hits) == 2, [h["id"] for h in hits]
+            finally:
+                await rag.finalize_storages()
+
+            # Reopen from the files: what retrieval will see after a restart.
+            on_disk = json.loads(
+                (tmp_path / "rag" / "rel-vectors" / "vdb_relationships.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            assert len(on_disk["data"]) == 2, on_disk["data"]
+
+        asyncio.run(run())
+
 
 @pytest.mark.offline
 class TestAdminWriteGateWaitsForPipeline:
@@ -444,5 +594,78 @@ class TestAdminWriteGateWaitsForPipeline:
                 pass
             elapsed = asyncio.get_running_loop().time() - entered_at
             assert elapsed < 1.0, f"gate waited without a pipeline ({elapsed:.2f}s)"
+
+        asyncio.run(run())
+
+
+@pytest.mark.offline
+class TestSelfLoopRelation:
+    """A relation whose two endpoints are the same entity must be refused.
+
+    ``acreate_relation`` takes the relation key lock on ``[source, target]``.
+    With both equal that asked for one non-reentrant lock twice, so the request
+    never returned -- and it kept the admin write gate, so every later graph
+    write and the ingestion pipeline of that knowledge base hung until restart.
+    One bad HTTP request was enough to wedge the whole knowledge base.
+    """
+
+    def test_duplicate_keys_do_not_deadlock_the_keyed_lock(self):
+        from lightrag.kg.shared_storage import (
+            get_storage_keyed_lock,
+            initialize_share_data,
+        )
+
+        initialize_share_data()
+
+        async def run():
+            for keys in (["a", "a"], ["b", "a", "b", "a"], ["c"], ["d", "d"]):
+                async with get_storage_keyed_lock(keys, namespace="selfloop-test"):
+                    pass
+
+        asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+    def test_self_relation_is_refused_and_the_graph_stays_writable(self, tmp_path):
+        from lightrag.kg.shared_storage import initialize_share_data
+
+        initialize_share_data()
+
+        async def run():
+            rag = TestAdminWriteGateWaitsForPipeline._rag(
+                tmp_path, workspace="selfloop-refused"
+            )
+            await rag.initialize_storages()
+            try:
+                await rag.acreate_entity("甲", {"description": "实体甲", "entity_type": "概念"})
+
+                with pytest.raises(ValueError) as exc:
+                    await asyncio.wait_for(
+                        rag.acreate_relation(
+                            "甲", "甲", {"description": "自己指向自己"}
+                        ),
+                        timeout=5,
+                    )
+                assert "self-loop" in str(exc.value)
+
+                # Nothing is left behind: the refusal wrote no edge and no
+                # vector, and the next write still gets through.
+                assert not await rag.chunk_entity_relation_graph.has_edge("甲", "甲")
+                from lightrag.utils import compute_mdhash_id
+
+                assert not await rag.relationships_vdb.get_by_id(
+                    compute_mdhash_id("甲甲", prefix="rel-")
+                )
+                await asyncio.wait_for(
+                    rag.acreate_entity("乙", {"description": "实体乙", "entity_type": "概念"}),
+                    timeout=5,
+                )
+                await asyncio.wait_for(
+                    rag.acreate_relation(
+                        "甲", "乙", {"description": "甲与乙相关", "keywords": "相关"}
+                    ),
+                    timeout=5,
+                )
+                assert await rag.chunk_entity_relation_graph.has_edge("甲", "乙")
+            finally:
+                await rag.finalize_storages()
 
         asyncio.run(run())

@@ -831,8 +831,11 @@ class _KeyedLockContext:
         self._namespace = namespace
 
         # The sorting is critical to ensure proper lock and release order
-        # to avoid deadlocks
-        self._keys = sorted(keys)
+        # to avoid deadlocks. De-duplicating matters for the same reason: a
+        # caller that passes the same key twice (a relation whose endpoints
+        # are equal) would otherwise wait forever on the second acquisition
+        # of a lock it already holds.
+        self._keys = sorted(set(keys))
         self._enable_logging = (
             enable_logging
             if enable_logging is not None
@@ -1351,6 +1354,60 @@ async def get_update_flag(namespace: str, workspace: str | None = None):
 
         _update_flags[final_namespace].append(new_update_flag)
         return new_update_flag
+
+
+async def release_update_flag(
+    namespace: str, update_flag, workspace: str | None = None
+) -> None:
+    """Unregister the update flag ``get_update_flag`` handed to one instance.
+
+    The counterpart a storage owes when it is done with a namespace, whether
+    by ``finalize()`` or because its ``initialize()`` failed. The list is only
+    ever appended to otherwise, so a server that keeps opening and evicting
+    knowledge bases grew it for the life of the process.
+
+    Removes exactly the caller's own flag and nothing else: an instance that
+    is still between ``get_update_flag`` and its first commit owns the others,
+    and dropping the whole list would make that commit fail with "namespace
+    not found in update flags".
+    """
+    global _update_flags
+    if _update_flags is None or update_flag is None:
+        return
+
+    final_namespace = get_final_namespace(namespace, workspace)
+
+    async with get_internal_lock():
+        flags = _update_flags.get(final_namespace)
+        if not flags:
+            return
+        kept = [flag for flag in flags if flag is not update_flag]
+        if len(kept) == len(flags):
+            # Not registered, or the flags are process-manager proxies, which
+            # are a fresh object on every access and so never match by
+            # identity. Nothing to do in either case.
+            return
+        if kept:
+            # In place, so anything still referring to the list sees the same
+            # object (in multiprocess mode that list lives in the manager).
+            flags[:] = kept
+        else:
+            _update_flags.pop(final_namespace, None)
+
+
+async def release_namespace_hold(
+    namespace: str, update_flag, workspace: str | None = None
+) -> None:
+    """Give up one namespace hold together with the caller's update flag.
+
+    What a file-backed storage owes when it stops using a namespace, both
+    when it is finalized and when its ``initialize()`` fails after
+    :func:`try_initialize_namespace` already counted it in: the caller owns
+    exactly one of each by then, and an instance that is being discarded
+    never reaches ``finalize()``.
+    """
+    await release_update_flag(namespace, update_flag, workspace)
+    await leave_namespace_init(namespace, workspace)
 
 
 async def set_all_update_flags(namespace: str, workspace: str | None = None):

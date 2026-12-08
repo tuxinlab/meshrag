@@ -1260,6 +1260,29 @@ def validate_workspace(workspace: str) -> str:
             f"Invalid workspace name {workspace!r}: must not begin or end with "
             "whitespace or end with a dot"
         )
+    # Characters Windows forbids in a file name, and its reserved device
+    # names: without this a kb_id like "kb:stream" passes validation and then
+    # every storage's os.makedirs fails with WinError 267 -- a 500 where the
+    # caller's id was the problem. Refused on every platform, so a name that
+    # works on one host cannot break the knowledge base when the data is
+    # moved to Windows.
+    invalid = [ch for ch in '<>:"|?*' if ch in workspace]
+    invalid += [ch for ch in workspace if ord(ch) < 32]
+    if invalid:
+        raise ValueError(
+            f"Invalid workspace name {workspace!r}: must not contain any of "
+            f"< > : \" | ? * or control characters"
+        )
+    reserved = workspace.split(".")[0].upper()
+    if reserved in {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }:
+        raise ValueError(
+            f"Invalid workspace name {workspace!r}: {reserved} is a reserved "
+            "device name on Windows"
+        )
     return workspace
 
 
@@ -3529,6 +3552,63 @@ def parse_relation_chunk_key(key: str) -> tuple[str, str]:
     if len(parts) != 2:
         raise ValueError(f"Invalid relation chunk key: {key}")
     return parts[0], parts[1]
+
+
+async def flush_storages_or_raise(storages: list[Any]) -> None:
+    """Commit every storage, and refuse to continue unless each one landed.
+
+    ``index_done_callback`` reports a commit that did not reach the file in
+    two ways: it raises, or it returns ``False`` when it declined the commit
+    (another process published first, or a recovery reload is still owed).
+    Both used to be swallowed by ``asyncio.gather``, so a document was marked
+    PROCESSED and an admin edit answered 200 while nothing had been written.
+
+    Every storage is awaited before the first failure is raised, so a failed
+    one cannot leave its siblings running detached. Only an explicit
+    ``False`` counts as a declined commit: the base signature is ``-> None``
+    and backends that return nothing have committed.
+    """
+    from .exceptions import IndexFlushError
+
+    storages = [storage for storage in storages if storage is not None]
+
+    async def _flush(storage_inst) -> None:
+        namespace = getattr(storage_inst, "final_namespace", None) or getattr(
+            storage_inst, "namespace", ""
+        )
+        try:
+            committed = await storage_inst.index_done_callback()
+        except Exception as e:
+            raise IndexFlushError(
+                type(storage_inst).__name__, namespace, e
+            ) from e
+        if committed is False:
+            raise IndexFlushError(
+                type(storage_inst).__name__,
+                namespace,
+                RuntimeError(
+                    "index_done_callback declined the commit: the storage "
+                    "reloaded a newer snapshot from disk, or still owes a "
+                    "recovery reload, and the pending mutations were not "
+                    "published"
+                ),
+            )
+
+    results = await asyncio.gather(
+        *(_flush(storage_inst) for storage_inst in storages),
+        return_exceptions=True,
+    )
+    errors = [result for result in results if isinstance(result, BaseException)]
+    if not errors:
+        return
+    # A cooperative cancellation is not a storage failure and must propagate
+    # as itself.
+    for error in errors:
+        if isinstance(error, asyncio.CancelledError):
+            raise error
+    for extra in errors[1:]:
+        logger.error(f"Additional index flush failure: {extra}")
+    raise errors[0]
 
 
 def generate_track_id(prefix: str = "upload") -> str:

@@ -22,6 +22,7 @@ from .shared_storage import (
     get_update_flag,
     set_all_update_flags,
     clear_all_update_flags,
+    release_namespace_hold,
     try_initialize_namespace,
 )
 
@@ -46,6 +47,7 @@ class JsonDocStatusStorage(DocStatusStorage):
         self._data = None
         self._storage_lock = None
         self.storage_updated = None
+        self._holds_namespace = False
 
     async def initialize(self):
         """Initialize storage data"""
@@ -55,21 +57,41 @@ class JsonDocStatusStorage(DocStatusStorage):
         self.storage_updated = await get_update_flag(
             self.namespace, workspace=self.workspace
         )
+        # A hard kill can leave a ``.tmp`` sibling behind, which nothing
+        # would clean up otherwise: reap the stale ones once, at startup.
+        from lightrag.file_atomic import reap_orphan_tmp_files
+
+        reap_orphan_tmp_files(self._file_name, workspace=self.workspace)
         async with get_data_init_lock():
             # check need_init must before get_namespace_data
             need_init = await try_initialize_namespace(
                 self.namespace, workspace=self.workspace
             )
+            self._holds_namespace = True
             self._data = await get_namespace_data(
                 self.namespace, workspace=self.workspace
             )
             if need_init:
-                loaded_data = load_json(self._file_name) or {}
-                async with self._storage_lock:
-                    self._data.update(loaded_data)
-                    logger.info(
-                        f"[{self.workspace}] Process {os.getpid()} doc status load {self.namespace} with {len(loaded_data)} records"
+                try:
+                    loaded_data = load_json(self._file_name) or {}
+                    async with self._storage_lock:
+                        self._data.update(loaded_data)
+                except BaseException:
+                    # Same reason as in JsonKVStorage.initialize: an instance
+                    # that is being discarded must not keep the load flag, or
+                    # the next one trusts an empty namespace and overwrites
+                    # the document records on its first commit.
+                    self._holds_namespace = False
+                    await release_namespace_hold(
+                        self.namespace,
+                        self.storage_updated,
+                        workspace=self.workspace,
                     )
+                    raise
+
+                logger.info(
+                    f"[{self.workspace}] Process {os.getpid()} doc status load {self.namespace} with {len(loaded_data)} records"
+                )
 
     async def filter_keys(self, keys: set[str]) -> set[str]:
         """Return keys that should be processed (not in storage or not successfully processed)"""
@@ -420,9 +442,14 @@ class JsonDocStatusStorage(DocStatusStorage):
         for a second instance opened on the same working directory.
         """
         await self.index_done_callback()
-        from .shared_storage import leave_namespace_init
-
-        await leave_namespace_init(self.namespace, workspace=self.workspace)
+        # Once per instance: a second call would release a hold that belongs
+        # to another instance and clear the shared dict under it.
+        if not self._holds_namespace:
+            return
+        self._holds_namespace = False
+        await release_namespace_hold(
+            self.namespace, self.storage_updated, workspace=self.workspace
+        )
 
     async def drop(self) -> dict[str, str]:
         """Drop all document status data from storage and clean up resources

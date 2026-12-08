@@ -19,7 +19,6 @@ from typing import (
     Awaitable,
     Callable,
     Iterator,
-    cast,
     final,
     Literal,
     Optional,
@@ -86,7 +85,6 @@ from lightrag.base import (
     DocStatus,
     DocStatusStorage,
     QueryParam,
-    StorageNameSpace,
     StoragesStatus,
     DeletionResult,
     OllamaServerInfos,
@@ -121,6 +119,7 @@ from lightrag.utils import (
     make_relation_chunk_key,
     normalize_source_ids_limit_method,
     reject_reasoning_only_answer,
+    flush_storages_or_raise,
 )
 from lightrag.types import KnowledgeGraph
 from lightrag.llm_roles import (  # noqa: F401 - mixin base + role types
@@ -925,23 +924,42 @@ class LightRAG(_RoleLLMMixin):
 
             await initialize_pipeline_status(workspace=self.workspace)
 
-            for storage in (
-                self.full_docs,
-                self.text_chunks,
-                self.full_entities,
-                self.full_relations,
-                self.entity_chunks,
-                self.relation_chunks,
-                self.entities_vdb,
-                self.relationships_vdb,
-                self.chunks_vdb,
-                self.chunk_entity_relation_graph,
-                self.llm_response_cache,
-                self.doc_status,
-            ):
-                if storage:
-                    # logger.debug(f"Initializing storage: {storage}")
-                    await storage.initialize()
+            initialized_storages = []
+            try:
+                for storage in (
+                    self.full_docs,
+                    self.text_chunks,
+                    self.full_entities,
+                    self.full_relations,
+                    self.entity_chunks,
+                    self.relation_chunks,
+                    self.entities_vdb,
+                    self.relationships_vdb,
+                    self.chunks_vdb,
+                    self.chunk_entity_relation_graph,
+                    self.llm_response_cache,
+                    self.doc_status,
+                ):
+                    if storage:
+                        # logger.debug(f"Initializing storage: {storage}")
+                        await storage.initialize()
+                        initialized_storages.append(storage)
+            except BaseException:
+                # The instance never reaches INITIALIZED, so finalize_storages
+                # would skip it and its caller discards it. What the storages
+                # that did initialize registered in process-wide state -- a
+                # hold on their namespace, an update flag -- has to go now, or
+                # it outlives the instance: the next one attaches to a
+                # namespace nobody is serving instead of reading its file.
+                for storage in reversed(initialized_storages):
+                    try:
+                        await storage.finalize()
+                    except Exception as finalize_error:
+                        logger.warning(
+                            f"Could not release {type(storage).__name__} after an "
+                            f"initialization error: {finalize_error}"
+                        )
+                raise
 
             self._storages_status = StoragesStatus.INITIALIZED
             logger.debug("All storage types initialized")
@@ -2986,9 +3004,12 @@ class LightRAG(_RoleLLMMixin):
     async def _insert_done(
         self, pipeline_status=None, pipeline_status_lock=None
     ) -> None:
-        tasks = [
-            cast(StorageNameSpace, storage_inst).index_done_callback()
-            for storage_inst in [  # type: ignore
+        # Raises when any storage did not make its commit durable. The
+        # callers rely on that: the pipeline sends the document down its
+        # FAILED path, so a later reprocess re-extracts and re-writes it —
+        # the only route by which the unpublished work comes back.
+        await flush_storages_or_raise(
+            [  # type: ignore
                 self.full_docs,
                 self.doc_status,
                 self.text_chunks,
@@ -3002,9 +3023,7 @@ class LightRAG(_RoleLLMMixin):
                 self.chunks_vdb,
                 self.chunk_entity_relation_graph,
             ]
-            if storage_inst is not None
-        ]
-        await asyncio.gather(*tasks)
+        )
 
         log_message = "In memory DB persist to disk"
         logger.info(log_message)
@@ -3037,6 +3056,18 @@ class LightRAG(_RoleLLMMixin):
     ) -> None:
         update_storage = False
         try:
+            # Validate before the first write: a self-loop is refused by the
+            # same rule as manual relation creation, and refusing up front
+            # leaves nothing half-inserted to roll back.
+            from lightrag.utils_graph import _reject_self_loop_relation
+
+            for relationship_data in custom_kg.get("relationships", []):
+                _reject_self_loop_relation(
+                    relationship_data.get("src_id"),
+                    relationship_data.get("tgt_id"),
+                    operation="insert",
+                )
+
             # Insert chunks into vector storage
             all_chunks_data: dict[str, dict[str, str]] = {}
             chunk_to_source_map: dict[str, str] = {}
