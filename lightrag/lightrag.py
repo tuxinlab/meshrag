@@ -120,6 +120,7 @@ from lightrag.utils import (
     subtract_source_ids,
     make_relation_chunk_key,
     normalize_source_ids_limit_method,
+    reject_reasoning_only_answer,
 )
 from lightrag.types import KnowledgeGraph
 from lightrag.llm_roles import (  # noqa: F401 - mixin base + role types
@@ -3562,7 +3563,12 @@ class LightRAG(_RoleLLMMixin):
                     enable_cot=True,
                     stream=param.stream,
                 )
-                if type(response) is str:
+                # A reasoning trace with no answer is a failed generation.
+                reject_reasoning_only_answer(response)
+                # isinstance, not exact type: a truncated non-streaming
+                # response arrives as TruncatedResponse (a str subclass) and must
+                # not be misclassified as a streaming iterator.
+                if isinstance(response, str):
                     if on_progress:
                         await on_progress("retrieval_done", {"status": "bypass"})
                     return {

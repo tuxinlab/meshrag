@@ -28,6 +28,9 @@ from lightrag.utils import (
     use_llm_func_with_cache,
     update_chunk_cache_list,
     remove_think_tags,
+    is_truncated_response,
+    is_reasoning_only_answer,
+    reject_reasoning_only_answer,
     pick_by_weighted_polling,
     pick_by_vector_similarity,
     process_chunks_unified,
@@ -233,7 +236,20 @@ async def _handle_entity_relation_summary(
                     global_config,
                     llm_response_cache,
                 )
-                return final_summary, True  # LLM was used for final summarization
+                if final_summary.strip():
+                    return final_summary, True  # LLM was used for final summarization
+                # The summary replaces every fragment it was asked to merge, so
+                # an empty one would erase them all. This is the shape a
+                # reasoning model returns when it emits only a trace: keep the
+                # raw fragments, trimmed to the same budget the summary had.
+                logger.warning(
+                    f"Summarizing {entity_or_relation_name}: empty summary, "
+                    "keeping the original descriptions"
+                )
+                kept = truncate_list_by_token_size(
+                    current_list, lambda desc: desc, summary_context_size, tokenizer
+                ) or current_list[:1]
+                return separator.join(kept), llm_was_used
 
         # Need to split into chunks - Map phase
         # Ensure each chunk has minimum 2 descriptions to guarantee progress
@@ -288,7 +304,17 @@ async def _handle_entity_relation_summary(
                     global_config,
                     llm_response_cache,
                 )
-                new_summaries.append(summary)
+                if summary.strip():
+                    new_summaries.append(summary)
+                else:
+                    # Never merge a group into nothing. Keeping the first
+                    # fragment still shrinks the group (2+ -> 1), so the
+                    # map-reduce loop keeps making progress.
+                    logger.warning(
+                        f"Summarizing {entity_or_relation_name}: empty summary for "
+                        f"a group of {len(chunk)} descriptions, keeping the first"
+                    )
+                    new_summaries.append(chunk[0])
                 llm_was_used = True  # Mark that LLM was used in reduce phase
 
         # Update current list with new summaries for next iteration
@@ -306,6 +332,25 @@ def _role_llm_func(global_config: dict, role: str) -> callable:
     role_funcs = global_config.get("role_llm_funcs") or {}
     func = role_funcs.get(role)
     return func if func is not None else global_config["llm_model_func"]
+
+
+def _drop_reasoning_only_cache_hit(
+    cached_result: tuple[str, int] | None,
+) -> tuple[str, int] | None:
+    """Treat a cached reasoning-only answer as a cache miss.
+
+    Entries written before the cache write was guarded can hold a ``<think>``
+    trace with no answer after it. Serving one would replay it forever; a miss
+    regenerates the answer, and the regenerated one overwrites the entry (or the
+    generation raises, as for a fresh miss).
+    """
+    if cached_result is not None and is_reasoning_only_answer(cached_result[0]):
+        logger.warning(
+            " == LLM cache == Ignoring a cached query answer that carries only "
+            "a reasoning trace; regenerating it"
+        )
+        return None
+    return cached_result
 
 
 async def _summarize_descriptions(
@@ -3479,8 +3524,10 @@ async def kg_query(
         query_param.model_func_id or "",
     )
 
-    cached_result = await handle_cache(
-        hashing_kv, args_hash, user_query, query_param.mode, cache_type="query"
+    cached_result = _drop_reasoning_only_cache_hit(
+        await handle_cache(
+            hashing_kv, args_hash, user_query, query_param.mode, cache_type="query"
+        )
     )
 
     if cached_result is not None:
@@ -3505,8 +3552,17 @@ async def kg_query(
             enable_cot=True,
             stream=query_param.stream,
         )
+        # A reasoning trace with no answer is a failed generation, not an
+        # answer: reject it before it is cached and replayed as the result.
+        reject_reasoning_only_answer(response)
 
-        if hashing_kv and hashing_kv.global_config.get("enable_llm_cache"):
+        # A truncated answer is partial by construction; caching it would serve
+        # the cut-off text to every later identical query.
+        if (
+            hashing_kv
+            and hashing_kv.global_config.get("enable_llm_cache")
+            and not is_truncated_response(response)
+        ):
             queryparam_dict = {
                 "mode": query_param.mode,
                 "response_type": query_param.response_type,
@@ -3665,8 +3721,10 @@ async def extract_keywords_only(
     hl_keywords = keywords_data.get("high_level_keywords", [])
     ll_keywords = keywords_data.get("low_level_keywords", [])
 
-    # 6. Cache only the processed keywords with cache type
-    if hl_keywords or ll_keywords:
+    # 6. Cache only the processed keywords with cache type. A truncated response
+    # may still repair into something keyword-shaped; caching that would pin
+    # the cut-off keywords for this query even after the token budget is raised.
+    if (hl_keywords or ll_keywords) and not is_truncated_response(result):
         cache_data = {
             "high_level_keywords": hl_keywords,
             "low_level_keywords": ll_keywords,
@@ -5648,8 +5706,10 @@ async def naive_query(
         query_param.enable_rerank,
         query_param.model_func_id or "",
     )
-    cached_result = await handle_cache(
-        hashing_kv, args_hash, user_query, query_param.mode, cache_type="query"
+    cached_result = _drop_reasoning_only_cache_hit(
+        await handle_cache(
+            hashing_kv, args_hash, user_query, query_param.mode, cache_type="query"
+        )
     )
     if cached_result is not None:
         cached_response, _ = cached_result  # Extract content, ignore timestamp
@@ -5665,8 +5725,17 @@ async def naive_query(
             enable_cot=True,
             stream=query_param.stream,
         )
+        # A reasoning trace with no answer is a failed generation, not an
+        # answer: reject it before it is cached and replayed as the result.
+        reject_reasoning_only_answer(response)
 
-        if hashing_kv and hashing_kv.global_config.get("enable_llm_cache"):
+        # A truncated answer is partial by construction; caching it would serve
+        # the cut-off text to every later identical query.
+        if (
+            hashing_kv
+            and hashing_kv.global_config.get("enable_llm_cache")
+            and not is_truncated_response(response)
+        ):
             queryparam_dict = {
                 "mode": query_param.mode,
                 "response_type": query_param.response_type,

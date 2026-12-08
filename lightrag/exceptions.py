@@ -118,6 +118,40 @@ class GraphWriteBusyError(RuntimeError):
     """
 
 
+class EmptyTruncatedResponseError(RuntimeError):
+    """A token-limit-truncated LLM response that carried nothing usable.
+
+    Two raise surfaces share it:
+
+    - the provider binding, when the response is empty and the finish reason is
+      the output token limit — the shape a thinking model returns when its
+      reasoning trace consumes the whole ``max_tokens`` budget before any
+      content is emitted;
+    - ``use_llm_func_with_cache``, for the case no binding can see: the trace
+      arrives inline as ``<think>...</think>`` with no answer after it, which is
+      NON-empty at the binding's own check and visibly empty only after
+      ``remove_think_tags``.
+
+    Deliberately absent from the binding's retry predicate, unlike the retryable
+    response-validity errors: hitting the token limit is a property of the
+    prompt and the configured output budget, so re-running the same call
+    re-buys the same full-budget generation just to fail identically. With a
+    reasoning model that generation can take minutes. Failing once is what
+    stops an empty knowledge graph from being indexed and reported as success.
+    """
+
+
+class ReasoningOnlyResponseError(RuntimeError):
+    """A query answer that carried a reasoning trace and no answer text.
+
+    A ``<think>...</think>`` trace with nothing after it is a NON-empty string,
+    so it would otherwise be returned — and cached — as the answer. Raised for
+    the sources no binding check sees: inline ``<think>`` in ``content``, custom
+    LLM functions. The token-limit variant raises
+    :class:`EmptyTruncatedResponseError` instead.
+    """
+
+
 class ChunkTokenLimitExceededError(ValueError):
     """Raised when a chunk exceeds the configured token limit."""
 

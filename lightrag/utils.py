@@ -46,6 +46,10 @@ from lightrag.constants import (
     VALID_SOURCE_IDS_LIMIT_METHODS,
     SOURCE_IDS_LIMIT_METHOD_FIFO,
 )
+from lightrag.exceptions import (
+    EmptyTruncatedResponseError,
+    ReasoningOnlyResponseError,
+)
 
 # Precompile regex pattern for JSON sanitization (module-level, compiled once)
 _SURROGATE_PATTERN = re.compile(r"[\uD800-\uDFFF\uFFFE\uFFFF]")
@@ -2258,12 +2262,174 @@ async def update_chunk_cache_list(
         )
 
 
+class TruncatedResponse(str):
+    """An LLM response that was cut off by the model's output token limit.
+
+    Behaves exactly like ``str`` so every downstream consumer — tolerant JSON
+    parsing, text sanitization, entity/relation extraction — keeps working on
+    the partial content unchanged. The only added meaning is a signal to the
+    LLM cache layer: a truncated response must NOT be persisted, because a
+    cached partial payload (e.g. cut-off extraction JSON) would be replayed on
+    every later run, even when a larger token budget would have produced the
+    complete output. See ``is_truncated_response`` and the cache-write guard in
+    ``use_llm_func_with_cache``.
+    """
+
+    __slots__ = ()
+
+
+def is_truncated_response(value: Any) -> bool:
+    """Return True if ``value`` is an LLM response flagged as token-limit truncated.
+
+    Safe for any input: non-string values (e.g. streaming async iterators) and
+    plain ``str`` responses from providers that do not emit the marker return
+    False, so callers degrade to the pre-existing "cache everything" behavior.
+    """
+    return isinstance(value, TruncatedResponse)
+
+
+def format_response_diagnostics(**fields: Any) -> str:
+    """Render provider response diagnostics as ``key=value`` pairs.
+
+    ``None`` becomes ``n/a`` so a field the provider did not report is visibly
+    absent rather than looking like a zero.
+    """
+    return ", ".join(
+        f"{key}={'n/a' if value is None else value}" for key, value in fields.items()
+    )
+
+
+def empty_length_truncated_hint(
+    budget_hint: str, *, reasoning_consumed_budget: bool = False
+) -> str:
+    """Explain an EMPTY response whose finish reason is the output token limit.
+
+    Shared by every binding so all providers describe the same failure
+    identically. This is the structurally-broken case, not "ran a bit long":
+    generation stopped before producing a single content token, so there is
+    nothing to salvage and nothing to cache — the caller raises rather than
+    returning "" and letting the document be indexed as an empty graph.
+
+    ``budget_hint`` names the provider's own output-budget knob, since that is
+    the actionable part and only the binding knows it.
+    """
+    cause = "generation hit the token limit before emitting any content"
+    if reasoning_consumed_budget:
+        cause += " (budget consumed by reasoning)"
+    return f"{cause}; {budget_hint}"
+
+
 def remove_think_tags(text: str) -> str:
-    """Remove <think>...</think> tags from the text
-    Remove  orphon ...</think> tags from the text also"""
-    return re.sub(
-        r"^(<think>.*?</think>|.*</think>)", "", text, flags=re.DOTALL
-    ).strip()
+    """Remove <think>...</think> tags and their content from the text.
+
+    Preserves the :class:`TruncatedResponse` marker so downstream consumers can
+    still distinguish partial model output after sanitization.
+
+    Handles two cases:
+    1. Complete <think>...</think> blocks anywhere in the text.
+    2. Orphaned </think> at the very start (e.g., from streaming that begins
+       mid-think-block), removing everything before and including it.
+    """
+    was_truncated = is_truncated_response(text)
+
+    # First, remove an orphaned </think> prefix: everything before the first
+    # </think> when no <think> tag precedes it.
+    text = re.sub(r"^((?!<think>).)*?</think>", "", text, flags=re.DOTALL)
+    # Then remove all complete <think>...</think> blocks
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    cleaned = text.strip()
+    return TruncatedResponse(cleaned) if was_truncated else cleaned
+
+
+def _reject_empty_truncated_response(
+    cleaned: str, *, raw_len: int, cache_type: str, chunk_id: str | None
+) -> None:
+    """Fail a truncated response that think-tag removal left with nothing.
+
+    The provider binding escalates its own empty + token-limit response, but it
+    cannot see this one: ``<think>reasoning</think>`` with no answer after it is
+    a NON-empty payload, so it passes the binding's check and only becomes
+    visibly empty here. This is the shared throat every KG-building LLM call
+    passes through, so the rule lands once for every provider.
+    """
+    if not is_truncated_response(cleaned) or cleaned.strip():
+        return
+    diagnostics = format_response_diagnostics(
+        chunk_id=chunk_id,
+        # Everything the model produced was reasoning, by construction: the
+        # payload was non-empty before think-tag removal and empty after.
+        reasoning_content_len=raw_len,
+    )
+    hint = empty_length_truncated_hint(
+        "consider raising the LLM's output token limit or disabling thinking "
+        "mode for this role",
+        reasoning_consumed_budget=True,
+    )
+    message = (
+        f"Received empty {cache_type} content after think-tag removal "
+        f"({diagnostics}): {hint}"
+    )
+    logger.error(message)
+    raise EmptyTruncatedResponseError(message)
+
+
+def is_reasoning_only_answer(response: Any) -> bool:
+    """Return True for a non-streaming answer that is a reasoning trace only.
+
+    True when nothing is left after ``remove_think_tags``, or when what is left
+    is an unclosed ``<think>`` block (inline reasoning cut off mid-trace).
+    False for streaming iterators, empty strings and any answer that carries
+    text outside the think block. Never raises.
+    """
+    if not isinstance(response, str) or not response.strip():
+        return False
+    cleaned = remove_think_tags(response)
+    unclosed_think = cleaned.startswith("<think>") and "</think>" not in cleaned
+    return not cleaned or unclosed_think
+
+
+def reject_reasoning_only_answer(response: Any) -> None:
+    """Fail a non-streaming query answer that is reasoning and nothing else.
+
+    Call it on the answering LLM's result BEFORE the query-cache write. The
+    query paths pass ``enable_cot=True`` for streaming, and a
+    ``<think>...</think>`` wrapper with no answer after it is a NON-empty
+    string, so without this check it is returned and cached as the answer. This
+    is the safety net for every source of that shape: models that put the trace
+    inline in ``content``, and custom LLM functions.
+
+    Raises :class:`EmptyTruncatedResponseError` for a ``TruncatedResponse`` and
+    :class:`ReasoningOnlyResponseError` otherwise. Streaming responses and
+    answers with text outside the think block pass through. Only lengths are
+    logged, never content.
+    """
+    if not is_reasoning_only_answer(response):
+        return
+    truncated = is_truncated_response(response)
+    diagnostics = format_response_diagnostics(
+        truncated=truncated,
+        response_len=len(response),
+        answer_len=0,
+    )
+    if truncated:
+        hint = empty_length_truncated_hint(
+            "consider raising the LLM's output token limit or disabling "
+            "thinking mode for the query role",
+            reasoning_consumed_budget=True,
+        )
+    else:
+        hint = (
+            "model returned reasoning-only output; consider disabling thinking "
+            "mode or lowering the reasoning effort for the query role"
+        )
+    message = (
+        "Query answer carried no text outside the reasoning trace "
+        f"({diagnostics}): {hint}"
+    )
+    logger.error(message)
+    if truncated:
+        raise EmptyTruncatedResponseError(message)
+    raise ReasoningOnlyResponseError(message)
 
 
 async def use_llm_func_with_cache(
@@ -2363,26 +2529,44 @@ async def use_llm_func_with_cache(
             safe_user_prompt, system_prompt=safe_system_prompt, **kwargs
         )
 
+        # ``remove_think_tags`` re-wraps its result, so the truncation marker
+        # survives sanitization and both the guard below and the caller read the
+        # same flag off ``res``.
+        raw_len = len(res)
         res = remove_think_tags(res)
+        _reject_empty_truncated_response(
+            res, raw_len=raw_len, cache_type=cache_type, chunk_id=chunk_id
+        )
+        res_truncated = is_truncated_response(res)
 
         # Generate timestamp for cache miss (LLM call completion time)
         current_timestamp = int(time.time())
 
         if llm_response_cache.global_config.get("enable_llm_cache_for_entity_extract"):
-            await save_to_cache(
-                llm_response_cache,
-                CacheData(
-                    args_hash=arg_hash,
-                    content=res,
-                    prompt=_prompt,
-                    cache_type=cache_type,
-                    chunk_id=chunk_id,
-                ),
-            )
+            if res_truncated:
+                # Do not persist truncated output: a cached partial payload
+                # (cut-off extraction JSON) would be replayed on every later
+                # run, even after the operator raises the token budget. Nothing
+                # is attached either, so no reference is left dangling.
+                logger.warning(
+                    f"Skipping LLM cache write for truncated {cache_type} response "
+                    f"(finish_reason=length, chunk_id={chunk_id})"
+                )
+            elif res:
+                await save_to_cache(
+                    llm_response_cache,
+                    CacheData(
+                        args_hash=arg_hash,
+                        content=res,
+                        prompt=_prompt,
+                        cache_type=cache_type,
+                        chunk_id=chunk_id,
+                    ),
+                )
 
-            # Add cache key to collector if provided
-            if cache_keys_collector is not None:
-                cache_keys_collector.append(cache_key)
+                # Add cache key to collector if provided
+                if cache_keys_collector is not None:
+                    cache_keys_collector.append(cache_key)
 
         return res, current_timestamp
 
@@ -2405,7 +2589,14 @@ async def use_llm_func_with_cache(
 
     # Generate timestamp for non-cached LLM call
     current_timestamp = int(time.time())
-    return remove_think_tags(res), current_timestamp
+    raw_len = len(res)
+    res = remove_think_tags(res)
+    # The no-cache path has nothing to poison, but the answer is still empty:
+    # reporting it here keeps the failure identical to the cached path.
+    _reject_empty_truncated_response(
+        res, raw_len=raw_len, cache_type=cache_type, chunk_id=chunk_id
+    )
+    return res, current_timestamp
 
 
 def get_content_summary(content: str, max_length: int = 250) -> str:

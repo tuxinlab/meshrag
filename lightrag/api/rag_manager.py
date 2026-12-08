@@ -11,6 +11,7 @@ from lightrag.utils import logger
 from lightrag.utils import (
     truncate_list_by_token_size,
     process_chunks_unified,
+    reject_reasoning_only_answer,
 )
 from lightrag.prompt import PROMPTS
 from lightrag.constants import (
@@ -743,6 +744,9 @@ class RAGManager:
             enable_cot=True,
             stream=param.stream,
         )
+        # A reasoning trace with no answer is a failed generation, not an
+        # answer to return to the client.
+        reject_reasoning_only_answer(response)
 
         # 构建 external_answers 数据 + 合并引用
         ext_answers = [
@@ -821,6 +825,9 @@ class RAGManager:
             enable_cot=True,
             stream=param.stream,
         )
+        # A reasoning trace with no answer is a failed generation, not an
+        # answer to return to the client.
+        reject_reasoning_only_answer(response)
 
         if param.stream:
             return {
@@ -1314,6 +1321,9 @@ class RAGManager:
             enable_cot=True,
             stream=param.stream,
         )
+        # A reasoning trace with no answer is a failed generation, not an
+        # answer to return to the client.
+        reject_reasoning_only_answer(response)
 
         # 透传 multi_kb_get_data() 已构建的完整 metadata
         final_metadata = (

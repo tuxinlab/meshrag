@@ -26,7 +26,10 @@ from lightrag.utils import (
     wrap_embedding_func_with_attrs,
     safe_unicode_decode,
     logger,
+    TruncatedResponse,
+    empty_length_truncated_hint,
 )
+from lightrag.exceptions import EmptyTruncatedResponseError
 
 from lightrag.types import GPTKeywordExtractionFormat
 from lightrag.api import __api_version__
@@ -74,6 +77,37 @@ class InvalidResponseError(Exception):
     """Custom exception class for triggering retry mechanism"""
 
     pass
+
+
+def _reasoning_text(obj: Any) -> str:
+    """Reasoning trace from a chat message or a streaming delta, in any dialect.
+
+    Three spellings are in the wild and they are not interchangeable:
+
+    - ``reasoning_content`` — DeepSeek-style APIs, and vLLM with a reasoning
+      parser. A documented field for some SDK versions.
+    - ``reasoning`` — Ollama's OpenAI-compatible endpoint, in both the
+      non-streaming message and every streaming delta. The OpenAI SDK does not
+      know this field, so it surfaces only through ``model_extra``.
+    - ``model_extra["reasoning_content"]`` — a provider-specific field the
+      installed SDK version has no attribute for yet.
+
+    Reading only the first one silently dropped the trace for every Ollama-served
+    reasoning model (qwen3, deepseek-r1, ...), which is the most common local
+    deployment: the thinking panel never received a token, in streaming or out.
+    """
+    for name in ("reasoning_content", "reasoning"):
+        value = getattr(obj, name, None)
+        if isinstance(value, str) and value:
+            return value
+
+    extra = getattr(obj, "model_extra", None)
+    if isinstance(extra, dict):
+        for name in ("reasoning_content", "reasoning"):
+            value = extra.get(name)
+            if isinstance(value, str) and value:
+                return value
+    return ""
 
 
 # Module-level cache for tiktoken encodings
@@ -283,9 +317,10 @@ async def openai_complete_if_cache(
     Chain of Thought capabilities. The reasoning content is seamlessly integrated into the response
     using <think>...</think> tags.
 
-    Note on `reasoning_content`: This feature relies on a Deepseek Style `reasoning_content`
-    in the API response, which may be provided by OpenAI-compatible endpoints that support
-    Chain of Thought.
+    Note on `reasoning_content`: This feature reads the reasoning field in the
+    dialects providers actually emit — DeepSeek-style `reasoning_content`, and
+    Ollama's `reasoning` (which the OpenAI SDK only exposes through
+    `model_extra`). See `_reasoning_text`.
 
     COT Integration Rules:
     1. COT content is accepted only when regular content is empty and `reasoning_content` has content.
@@ -293,7 +328,10 @@ async def openai_complete_if_cache(
     3. If both `content` and `reasoning_content` are present simultaneously, reasoning is ignored.
     4. If both fields have content from the start, COT is never activated.
     5. For streaming: COT content is inserted into the content stream with <think> tags.
-    6. For non-streaming: COT content is prepended to regular content with <think> tags.
+    6. For non-streaming: reasoning is never returned. It is ignored once content
+       exists, and a reasoning-only response is reported as the empty response it
+       is — wrapping it in <think>...</think> would turn a failed generation into
+       a non-empty "answer" that skips the retry and gets cached as the result.
 
     Args:
         model: The OpenAI model to use. For Azure, this can be the deployment name.
@@ -329,7 +367,13 @@ async def openai_complete_if_cache(
         of text chunks if streaming. COT content is wrapped in <think>...</think> tags.
 
     Raises:
-        InvalidResponseError: If the response from OpenAI is invalid or empty.
+        InvalidResponseError: If the response from OpenAI API is invalid or empty.
+            Retried. An empty response is reported with its cause when known
+            (reasoning-only output, or a model that produced nothing).
+        EmptyTruncatedResponseError: Empty response whose finish reason is the
+            output token limit — a thinking model whose trace consumed the whole
+            ``max_tokens`` budget. NOT retried: the outcome is deterministic for
+            the same prompt and budget, so retrying only repeats the cost.
         APIConnectionError: If there is a connection error with the OpenAI API.
         RateLimitError: If the OpenAI API rate limit is exceeded.
         APITimeoutError: If the OpenAI API request times out.
@@ -480,7 +524,7 @@ async def openai_complete_if_cache(
 
                     delta = chunk.choices[0].delta
                     content = getattr(delta, "content", None)
-                    reasoning_content = getattr(delta, "reasoning_content", "")
+                    reasoning_content = _reasoning_text(delta)
 
                     # Handle COT logic for streaming (only if enabled)
                     if enable_cot:
@@ -640,63 +684,96 @@ async def openai_complete_if_cache(
                 final_content = message.parsed.model_dump_json()
                 logger.debug("Using parsed structured response from API")
             else:
-                # Handle regular content responses
+                # Handle regular content responses. Reasoning is read only to
+                # diagnose an empty answer; it is never returned on this path
+                # (rule 6 in the docstring).
                 content = getattr(message, "content", None)
-                reasoning_content = getattr(message, "reasoning_content", "")
+                reasoning_content = _reasoning_text(message)
+                final_content = content or ""
 
-                # Handle COT logic for non-streaming responses (only if enabled)
-                final_content = ""
-
-                if enable_cot:
-                    # Check if we should include reasoning content
-                    should_include_reasoning = False
-                    if reasoning_content and reasoning_content.strip():
-                        if not content or content.strip() == "":
-                            # Case 1: Only reasoning content, should include COT
-                            should_include_reasoning = True
-                            final_content = (
-                                content or ""
-                            )  # Use empty string if content is None
-                        else:
-                            # Case 3: Both content and reasoning_content present, ignore reasoning
-                            should_include_reasoning = False
-                            final_content = content
-                    else:
-                        # No reasoning content, use regular content
-                        final_content = content or ""
-
-                    # Apply COT wrapping if needed
-                    if should_include_reasoning:
-                        if r"\u" in reasoning_content:
-                            reasoning_content = safe_unicode_decode(
-                                reasoning_content.encode("utf-8")
-                            )
-                        final_content = (
-                            f"<think>{reasoning_content}</think>{final_content}"
-                        )
-                else:
-                    # COT disabled, only use regular content
-                    final_content = content or ""
+                # Count usage BEFORE the validation below raises: the request
+                # consumed its budget whether or not the response is usable — a
+                # reasoning model that burned the whole output budget on its
+                # trace is exactly the case that raises, and omitting it would
+                # under-report by a full-budget generation.
+                if token_tracker and hasattr(response, "usage"):
+                    token_counts = {
+                        "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),
+                        "completion_tokens": getattr(
+                            response.usage, "completion_tokens", 0
+                        ),
+                        "total_tokens": getattr(response.usage, "total_tokens", 0),
+                    }
+                    token_tracker.add_usage(token_counts)
 
                 # Validate final content
                 if not final_content or final_content.strip() == "":
-                    logger.error("Received empty content from OpenAI API")
+                    # Distinguish the empty-content failure modes so the retry
+                    # ERROR lines (and the final re-raised error, which reaches
+                    # doc_status.error_msg) carry the root cause: a reasoning
+                    # model swallowing the output vs token-limit truncation vs
+                    # a genuinely empty response.
+                    finish_reason = getattr(response.choices[0], "finish_reason", None)
+                    usage = getattr(response, "usage", None)
+                    completion_tokens = getattr(usage, "completion_tokens", None)
+                    usage_details = getattr(usage, "completion_tokens_details", None)
+                    reasoning_tokens = getattr(usage_details, "reasoning_tokens", None)
+                    reasoning_len = (
+                        len(reasoning_content.strip()) if reasoning_content else 0
+                    )
+                    diagnostics = (
+                        f"finish_reason={finish_reason if finish_reason is not None else 'n/a'}, "
+                        f"completion_tokens={completion_tokens if completion_tokens is not None else 'n/a'}, "
+                        f"reasoning_tokens={reasoning_tokens if reasoning_tokens is not None else 'n/a'}, "
+                        f"reasoning_content_len={reasoning_len}"
+                    )
+                    if finish_reason == "length":
+                        hint = empty_length_truncated_hint(
+                            "consider raising the output token limit "
+                            "(OPENAI_LLM_MAX_TOKENS) or disabling thinking mode "
+                            "for this role (Ollama: OPENAI_LLM_REASONING_EFFORT=none)",
+                            reasoning_consumed_budget=bool(reasoning_len),
+                        )
+                    elif reasoning_len:
+                        hint = (
+                            "model returned reasoning-only output (reasoning is "
+                            "discarded on this path); consider disabling thinking "
+                            "mode for this role"
+                        )
+                    else:
+                        hint = "model produced no output"
+                    error_message = (
+                        f"Received empty content from OpenAI API "
+                        f"({diagnostics}): {hint}"
+                    )
+                    logger.error(error_message)
                     await openai_async_client.close()  # Ensure client is closed
-                    raise InvalidResponseError("Received empty content from OpenAI API")
+                    # The TYPE selects the retry policy: token-limit exhaustion
+                    # is deterministic for a given prompt and output budget, so
+                    # it raises EmptyTruncatedResponseError — absent from the
+                    # retry predicate — and fails after one request instead of
+                    # buying two more full-budget generations plus backoff. The
+                    # other empty modes stay retryable: those are sampling
+                    # artifacts a fresh attempt can genuinely fix.
+                    if finish_reason == "length":
+                        raise EmptyTruncatedResponseError(error_message)
+                    raise InvalidResponseError(error_message)
 
             # Apply Unicode decoding to final content if needed
             if r"\u" in final_content:
                 final_content = safe_unicode_decode(final_content.encode("utf-8"))
 
-            if token_tracker and hasattr(response, "usage"):
-                token_counts = {
-                    "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),
-                    "completion_tokens": getattr(
-                        response.usage, "completion_tokens", 0
-                    ),
-                    "total_tokens": getattr(response.usage, "total_tokens", 0),
-                }
-                token_tracker.add_usage(token_counts)
+            # Flag token-limit truncation so the cache layer skips persisting
+            # partial output. The content is still returned unchanged for
+            # best-effort salvage (e.g. tolerant JSON parsing); TruncatedResponse
+            # is a str subclass, so downstream processing is unaffected.
+            if getattr(response.choices[0], "finish_reason", None) == "length":
+                logger.warning(
+                    "OpenAI response truncated by token limit "
+                    f"(finish_reason=length, content_len={len(final_content)}), "
+                    "returning partial content"
+                )
+                final_content = TruncatedResponse(final_content)
 
             logger.debug(f"Response content len: {len(final_content)}")
             verbose_debug(f"Response: {response}")
