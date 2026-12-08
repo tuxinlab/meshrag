@@ -1189,6 +1189,37 @@ def create_app(args):
                 max_async = kwargs.pop("max_async", None)
                 timeout = kwargs.pop("timeout", None)
 
+                # Bind the override into a function whose signature the
+                # provider wrapper actually accepts.
+                #
+                # The bundled ``*_complete`` wrappers disagree on how a model
+                # and an endpoint reach them: openai/azure/gemini/aws take
+                # them as ARGUMENTS, while ollama and lollms read the model
+                # from ``hashing_kv.global_config["llm_model_name"]`` and
+                # their first positional parameter is ``prompt``. Passing
+                # ``model=...`` to those raised "got multiple values for
+                # argument 'model'" (or rejected ``base_url`` as an unknown
+                # keyword), so ANY per-role model override crashed every call
+                # for the role -- documents landed FAILED, queries failed.
+                if binding in ("ollama", "lollms"):
+                    # The model name is read from global config at call time,
+                    # so it cannot travel through kwargs; it is applied by
+                    # ``_wrap_llm_role_func`` from ``RoleLLMConfig`` instead.
+                    # ``host`` is the transport kwarg these wrappers accept.
+                    if host:
+                        kwargs["host"] = host
+                    if api_key:
+                        kwargs["api_key"] = api_key
+                    role_cfgs[role] = RoleLLMConfig(
+                        func=func,
+                        kwargs=kwargs or None,
+                        max_async=max_async,
+                        timeout=timeout,
+                        model_name=model,
+                        metadata={"binding": binding},
+                    )
+                    continue
+
                 if host:
                     kwargs["base_url"] = host
                 if api_key:
@@ -1201,6 +1232,8 @@ def create_app(args):
                     kwargs=kwargs or None,
                     max_async=max_async,
                     timeout=timeout,
+                    model_name=model,
+                    metadata={"binding": binding},
                 )
             return role_cfgs or None
 

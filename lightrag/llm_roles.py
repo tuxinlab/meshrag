@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -123,6 +124,12 @@ class RoleLLMConfig:
     max_async: int | None = None
     timeout: int | None = None
     metadata: dict[str, Any] | None = None
+    # Model override for bindings whose wrapper reads the name from
+    # ``hashing_kv.global_config["llm_model_name"]`` instead of accepting it as
+    # an argument (ollama, lollms). Passing ``model=`` to those wrappers is a
+    # TypeError, because their first parameter is ``prompt``. The role wrapper
+    # applies this value around the call instead.
+    model_name: str | None = None
 
 
 @dataclass
@@ -135,6 +142,7 @@ class _RoleLLMState:
     timeout: int | None
     metadata: dict[str, Any] = field(default_factory=dict)
     wrapped: Callable[..., object] | None = None
+    model_name: str | None = None
 
 
 def _role_max_async_seed(
@@ -273,15 +281,40 @@ class _RoleLLMMixin:
             )
         spec = ROLES_BY_NAME[role_name]
         bound = partial(raw_func, hashing_kv=self.llm_response_cache, **model_kwargs)
+        state = self._role_llm_states.get(role_name)
+        model_name = state.model_name if state is not None else None
 
-        async def call_with_role_timeout(*args: Any, **kwargs: Any) -> object:
+        @asynccontextmanager
+        async def _role_call_scope():
             # Set inside the executing task, so apply_llm_timeout sees this
             # role's timeout however deep the provider wrapper sits.
             token = _ROLE_LLM_TIMEOUT.set(timeout)
+            # A binding that reads the model name from the shared global config
+            # cannot receive it as an argument; swap it in for this call only,
+            # and put the base name back afterwards so a concurrent call of
+            # another role (or the base function) is unaffected.
+            global_config = None
+            base_model = None
+            swapped = False
+            if model_name:
+                global_config = getattr(self.llm_response_cache, "global_config", None)
+                if isinstance(global_config, dict):
+                    base_model = global_config.get("llm_model_name")
+                    global_config["llm_model_name"] = model_name
+                    swapped = True
             try:
-                return await bound(*args, **kwargs)
+                yield
             finally:
+                if swapped:
+                    if base_model is None:
+                        global_config.pop("llm_model_name", None)
+                    else:
+                        global_config["llm_model_name"] = base_model
                 _ROLE_LLM_TIMEOUT.reset(token)
+
+        async def call_with_role_timeout(*args: Any, **kwargs: Any) -> object:
+            async with _role_call_scope():
+                return await bound(*args, **kwargs)
 
         return priority_limit_async_func_call(
             max_async,
@@ -445,6 +478,7 @@ class _RoleLLMMixin:
             timeout=state.timeout,
             metadata=deepcopy(state.metadata),
             wrapped=state.wrapped,
+            model_name=state.model_name,
         )
 
         try:

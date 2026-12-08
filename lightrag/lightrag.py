@@ -923,6 +923,7 @@ class LightRAG(_RoleLLMMixin):
                 max_async=max_async,
                 timeout=cfg.timeout,
                 metadata=dict(cfg.metadata or {}),
+                model_name=cfg.model_name,
             )
 
         self._rebuild_role_llm_funcs()

@@ -137,3 +137,69 @@ def asyncio_run(coro):
     import asyncio
 
     return asyncio.run(coro)
+
+
+@pytest.mark.offline
+class TestRoleModelNameReachesBindingsThatReadItFromConfig:
+    """A role's model name must reach bindings that do not take it as an arg.
+
+    ``ollama_model_complete`` and ``lollms_model_complete`` read the model from
+    ``hashing_kv.global_config["llm_model_name"]`` and take ``prompt`` as their
+    first positional parameter. Passing ``model=`` crashed with "got multiple
+    values for argument 'model'", and ``base_url`` was an unknown keyword --
+    so any ``EXTRACT_LLM_MODEL`` / ``QUERY_LLM_MODEL`` override failed every
+    call for that role. The wrapper applies ``RoleLLMConfig.model_name``
+    around the call instead.
+    """
+
+    def _rag_with_role(self, **cfg):
+        from lightrag.llm_roles import RoleLLMConfig
+
+        return _rag(role_llm_configs={"extract": RoleLLMConfig(**cfg)})
+
+    def test_the_role_model_is_used_for_the_call_and_restored_after(self):
+        from lightrag.operate import _role_llm_func
+
+        seen = {}
+
+        async def probe(prompt, **kwargs):
+            seen["model"] = self._rag_instance.llm_response_cache.global_config.get(
+                "llm_model_name"
+            )
+            return "ok"
+
+        self._rag_instance = self._rag_with_role(
+            func=probe, model_name="qwen3.5:0.8b"
+        )
+        rag = self._rag_instance
+        rag.llm_response_cache.global_config["llm_model_name"] = "base-model"
+
+        resolved = _role_llm_func(rag._build_global_config(), "extract")
+        assert asyncio_run(resolved("hello")) == "ok"
+        assert seen["model"] == "qwen3.5:0.8b"
+        # The shared config keeps the base name for every other caller.
+        assert rag.llm_response_cache.global_config["llm_model_name"] == "base-model"
+
+    def test_a_base_model_is_removed_again_when_it_was_unset(self):
+        from lightrag.operate import _role_llm_func
+
+        async def probe(prompt, **kwargs):
+            return "ok"
+
+        rag = self._rag_with_role(func=probe, model_name="role-model")
+        rag.llm_response_cache.global_config.pop("llm_model_name", None)
+        resolved = _role_llm_func(rag._build_global_config(), "extract")
+        assert asyncio_run(resolved("hello")) == "ok"
+        assert "llm_model_name" not in rag.llm_response_cache.global_config
+
+    def test_no_model_name_leaves_the_config_alone(self):
+        from lightrag.operate import _role_llm_func
+
+        async def probe(prompt, **kwargs):
+            return "ok"
+
+        rag = self._rag_with_role(func=probe)
+        rag.llm_response_cache.global_config["llm_model_name"] = "base-model"
+        resolved = _role_llm_func(rag._build_global_config(), "extract")
+        assert asyncio_run(resolved("hello")) == "ok"
+        assert rag.llm_response_cache.global_config["llm_model_name"] == "base-model"
