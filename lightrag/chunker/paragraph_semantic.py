@@ -239,6 +239,30 @@ def _is_table_paragraph(text: str) -> bool:
     return stripped.startswith("<table ") and stripped.endswith("</table>")
 
 
+def _is_atomic_markup_paragraph(text: str) -> bool:
+    """Whether ``text`` carries markup that must never be cut in two.
+
+    ``<drawing .../>`` and ``<equation>...</equation>`` carry their meaning in
+    the tag itself, and image analysis appends ``[Image: ...]`` right after
+    the drawing tag. Splitting such a paragraph at an arbitrary character
+    leaves one chunk holding a truncated tag (``src="" /> [Image:``) and the
+    next holding the description with no owner -- both unreadable, and the
+    drawing reference lost.
+
+    The paragraph is therefore treated as indivisible: it is placed whole,
+    and if it does not fit the budget it gets a chunk of its own (over the
+    soft target rather than truncated). Losing a few tokens of budget is
+    recoverable; losing the association between an image and its description
+    is not.
+    """
+    stripped = text.strip()
+    return (
+        stripped.startswith("<drawing ")
+        or stripped.startswith("<equation>")
+        or "<drawing " in stripped
+    )
+
+
 def _block_to_paragraphs(content: str) -> list[dict[str, Any]]:
     """Recover the per-paragraph view of a rewritten block.
 
@@ -250,7 +274,13 @@ def _block_to_paragraphs(content: str) -> list[dict[str, Any]]:
     for line in content.split("\n"):
         if not line.strip():
             continue
-        paragraphs.append({"text": line, "is_table": _is_table_paragraph(line)})
+        paragraphs.append(
+            {
+                "text": line,
+                "is_table": _is_table_paragraph(line),
+                "is_atomic": _is_atomic_markup_paragraph(line),
+            }
+        )
     return paragraphs
 
 
@@ -1465,7 +1495,10 @@ def _split_long_block(
         # ``last_min`` mirrors TableRowSplit's ratio (no separate constant — the
         # tail-merge threshold is purely a row-balancing heuristic).
         last_min = max(int(target_max * _TABLE_MIN_LAST_RATIO), 1)
-        pieces: list[str] = []
+        # (text, atomic): an atomic piece carries markup whose tag and its
+        # trailing ``[Image: ...]`` description must stay together, so it is
+        # never character-split even when it exceeds the budget.
+        pieces: list[tuple[str, bool]] = []
         for para in paragraphs:
             text = para["text"]
             if (
@@ -1473,7 +1506,8 @@ def _split_long_block(
                 and _count_tokens(tokenizer, text) > target_max
             ):
                 pieces.extend(
-                    _split_table_text(
+                    (piece, False)
+                    for piece in _split_table_text(
                         text,
                         tokenizer=tokenizer,
                         target_max=target_max,
@@ -1482,7 +1516,7 @@ def _split_long_block(
                     )
                 )
             else:
-                pieces.append(text)
+                pieces.append((text, bool(para.get("is_atomic", False))))
 
         # Step 2: greedy-pack pieces into chunks ≤ target_max. A piece
         # that is itself oversized (e.g. a single dense prose paragraph
@@ -1496,8 +1530,17 @@ def _split_long_block(
         chunks_text: list[str] = []
         buf: list[str] = []
         buf_tokens = 0
-        for piece in pieces:
+        for piece, is_atomic in pieces:
             piece_tokens = _count_tokens(tokenizer, piece)
+            if is_atomic and piece_tokens > target_max:
+                # Keep the tag and its description in one piece. Cutting it
+                # would separate a drawing from the image description that was
+                # attached to it, and leave a truncated tag in one chunk.
+                if buf:
+                    chunks_text.append("\n".join(buf))
+                    buf, buf_tokens = [], 0
+                chunks_text.append(piece)
+                continue
             if piece_tokens > target_max:
                 if buf:
                     chunks_text.append("\n".join(buf))
