@@ -872,3 +872,67 @@ class TestExternalKBMockEndpoints:
         data = response.json()
         assert data["status"] == "success"
         assert "answer" in data
+
+
+@pytest.mark.offline
+class TestExternalKBMockEndpointsReadTheConfiguredKnowledgeBase:
+    """/ext/* must read the deployment's knowledge base, not a hard-coded id.
+
+    Both endpoints called ``rag_manager.get_rag("kb1")``. A deployment whose
+    knowledge base has any other name -- which is every deployment that never
+    created one called "kb1", including the default setup -- got an empty
+    retrieval from its own external-KB simulation endpoint. The existing tests
+    could not see it: they asserted on the response shape and never on which
+    knowledge base ``get_rag`` was asked for.
+    """
+
+    @staticmethod
+    def _mgr(default_kb="the-default"):
+        from unittest.mock import AsyncMock, MagicMock
+
+        rag = MagicMock()
+        rag.aquery_data = AsyncMock(return_value={"status": "success", "data": {"chunks": []}})
+        rag.aquery_llm = AsyncMock(
+            return_value={
+                "status": "success",
+                "data": {"references": []},
+                "llm_response": {"content": "answer", "is_streaming": False},
+            }
+        )
+        manager = MagicMock()
+        manager.get_rag = AsyncMock(return_value=rag)
+        manager.default_kb = default_kb
+        return manager, rag
+
+    def test_retrieval_reads_the_default_knowledge_base(self, test_app):
+        manager, _ = self._mgr()
+        client = _make_client(manager)
+        resp = client.post(
+            "/ext/retrieval",
+            json={"query": "q", "top_k": 3},
+            headers={"Authorization": f"Bearer {_EXT_KB_TEST_API_KEY}"},
+        )
+        assert resp.status_code == 200
+        manager.get_rag.assert_awaited_once_with("the-default")
+
+    def test_retrieval_honours_an_explicit_knowledge_base(self, test_app):
+        manager, _ = self._mgr()
+        client = _make_client(manager)
+        resp = client.post(
+            "/ext/retrieval",
+            json={"query": "q", "top_k": 3, "kb_id": "finance"},
+            headers={"Authorization": f"Bearer {_EXT_KB_TEST_API_KEY}"},
+        )
+        assert resp.status_code == 200
+        manager.get_rag.assert_awaited_once_with("finance")
+
+    def test_rag_endpoint_reads_the_default_knowledge_base(self, test_app):
+        manager, _ = self._mgr()
+        client = _make_client(manager)
+        resp = client.post(
+            "/ext/rag",
+            json={"query": "q"},
+            headers={"Authorization": f"Bearer {_EXT_KB_TEST_API_KEY}"},
+        )
+        assert resp.status_code == 200
+        manager.get_rag.assert_awaited_once_with("the-default")

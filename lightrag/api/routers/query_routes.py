@@ -1654,11 +1654,21 @@ def create_query_routes(
 
         query: str
         top_k: int = Field(default=5, ge=1, le=50)
+        # Optional: which knowledge base to read. Omitted means the deployment's
+        # default. A hard-coded id cannot work for anyone whose knowledge base
+        # is named differently -- including every deployment that never created
+        # one called "kb1".
+        kb_id: Optional[str] = Field(
+            default=None, description="Knowledge base to read; default if omitted"
+        )
 
     class ExtRAGRequest(BaseModel):
         """RAG 型请求，与 external_kb_client 发出的格式一致。"""
 
         query: str
+        kb_id: Optional[str] = Field(
+            default=None, description="Knowledge base to read; default if omitted"
+        )
 
     @router.post(
         "/ext/retrieval",
@@ -1674,14 +1684,14 @@ def create_query_routes(
         需要通过 Authorization: Bearer {api_key} 认证。
         接受 {"query": "...", "top_k": 5}，
         返回 {"status": "success", "results": [{"content": ..., "file_path": ...}]}。
-        默认使用 kb1 知识库。
+        默认读取本部署的默认知识库；请求体可传 kb_id 指定。
         """
         # 校验 Bearer Token
         _require_ext_kb_key(authorization)
 
         param = QueryParam(mode="mix", top_k=req.top_k, chunk_top_k=req.top_k)
         try:
-            rag = await rag_manager.get_rag("kb1")
+            rag = await rag_manager.get_rag(req.kb_id or rag_manager.default_kb)
             result = await rag.aquery_data(req.query, param=param)
 
             if isinstance(result, dict) and result.get("status") == "success":
@@ -1713,14 +1723,14 @@ def create_query_routes(
         需要通过 Authorization: Bearer {api_key} 认证。
         接受 {"query": "..."}，
         返回 {"status": "success", "answer": "...", "references": [{"file_path": ...}]}。
-        默认使用 kb1 知识库。
+        默认读取本部署的默认知识库；请求体可传 kb_id 指定。
         """
         # 校验 Bearer Token
         _require_ext_kb_key(authorization)
 
         param = QueryParam(mode="mix", stream=False)
         try:
-            rag = await rag_manager.get_rag("kb1")
+            rag = await rag_manager.get_rag(req.kb_id or rag_manager.default_kb)
             result = await rag.aquery_llm(req.query, param=param)
 
             if isinstance(result, dict):
