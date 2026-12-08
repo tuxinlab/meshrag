@@ -104,6 +104,33 @@ class TestSingleKbBudget:
         surviving = {c["reference_id"] for c in out_chunks}
         assert {r["reference_id"] for r in out_refs} == surviving
 
+    def test_shared_reference_survives_while_any_chunk_of_it_does(self):
+        """A file's reference must stay while any of its chunks survives.
+
+        ``generate_reference_list_from_chunks`` assigns one reference_id per
+        file_path, so several chunks share an id. Dropping one of them must not
+        remove the reference that the remaining chunks still cite.
+        """
+        chunks = [
+            {"reference_id": "1", "content": "x" * 40},
+            {"reference_id": "1", "content": "x" * 40},
+            {"reference_id": "2", "content": "x" * 40},
+        ]
+        refs = [
+            {"reference_id": "1", "file_path": "a.txt"},
+            {"reference_id": "2", "file_path": "b.txt"},
+        ]
+        _, failure, out_chunks, out_refs, _ = self._enforce(
+            chunks, refs, max_total_tokens=240
+        )
+        assert failure is None
+        surviving = {c["reference_id"] for c in out_chunks}
+        assert {r["reference_id"] for r in out_refs} == surviving
+        # The tail chunks are dropped: both of b.txt's are gone (it only has
+        # one), while a.txt keeps its citation because its first chunk survives.
+        assert "1" in surviving
+        assert "2" not in surviving
+
     def test_budget_smaller_than_system_prompt_reports_failure(self):
         _, failure, _, _, _ = self._enforce([], [], max_total_tokens=5)
         assert failure is not None and "budget" in failure.lower()
