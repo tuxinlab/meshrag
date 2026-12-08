@@ -468,6 +468,7 @@
       "keywordsPlaceholder": "الكلمات المفتاحية",
       "descriptionPlaceholder": "الوصف",
       "entitiesRequired": "كلا الكيانين مطلوبان",
+      "entitiesMustDiffer": "يجب أن يختلف كيان المصدر عن الكيان الهدف",
       "success": "تم إنشاء العلاقة"
     },
     "mergeEntities": {

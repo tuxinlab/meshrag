@@ -468,6 +468,7 @@
       "keywordsPlaceholder": "Từ khóa",
       "descriptionPlaceholder": "Mô tả",
       "entitiesRequired": "Cả hai thực thể là bắt buộc",
+      "entitiesMustDiffer": "Thực thể nguồn và thực thể đích phải khác nhau",
       "success": "Đã tạo mối quan hệ"
     },
     "mergeEntities": {

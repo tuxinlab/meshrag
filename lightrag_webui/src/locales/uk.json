@@ -468,6 +468,7 @@
       "keywordsPlaceholder": "Ключові слова",
       "descriptionPlaceholder": "Опис",
       "entitiesRequired": "Потрібні обидві сутності",
+      "entitiesMustDiffer": "Вихідна та цільова сутності мають відрізнятися",
       "success": "Зв'язок створено"
     },
     "mergeEntities": {

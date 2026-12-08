@@ -468,6 +468,7 @@
       "keywordsPlaceholder": "Schlüsselwörter",
       "descriptionPlaceholder": "Beschreibung",
       "entitiesRequired": "Beide Entitäten sind erforderlich",
+      "entitiesMustDiffer": "Quell- und Zielentität dürfen nicht identisch sein",
       "success": "Beziehung erstellt"
     },
     "mergeEntities": {

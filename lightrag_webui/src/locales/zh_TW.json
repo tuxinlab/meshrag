@@ -468,6 +468,7 @@
       "keywordsPlaceholder": "關鍵詞",
       "descriptionPlaceholder": "描述",
       "entitiesRequired": "兩個實體皆為必填",
+      "entitiesMustDiffer": "來源實體與目標實體不能相同",
       "success": "關係已建立"
     },
     "mergeEntities": {

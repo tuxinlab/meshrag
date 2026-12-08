@@ -469,6 +469,7 @@
       "keywordsPlaceholder": "关键词",
       "descriptionPlaceholder": "描述",
       "entitiesRequired": "源实体与目标实体均需填写",
+      "entitiesMustDiffer": "源实体与目标实体不能相同",
       "success": "关系已创建"
     },
     "mergeEntities": {

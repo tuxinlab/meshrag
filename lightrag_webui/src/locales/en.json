@@ -469,6 +469,7 @@
       "keywordsPlaceholder": "Keywords",
       "descriptionPlaceholder": "Description",
       "entitiesRequired": "Both entities are required",
+      "entitiesMustDiffer": "Source and target must be different entities",
       "success": "Relation created"
     },
     "mergeEntities": {

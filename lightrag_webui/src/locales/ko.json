@@ -468,6 +468,7 @@
       "keywordsPlaceholder": "키워드",
       "descriptionPlaceholder": "설명",
       "entitiesRequired": "두 엔티티 모두 필요합니다",
+      "entitiesMustDiffer": "출발 엔티티와 도착 엔티티는 달라야 합니다",
       "success": "관계가 생성되었습니다"
     },
     "mergeEntities": {

@@ -468,6 +468,7 @@
       "keywordsPlaceholder": "キーワード",
       "descriptionPlaceholder": "説明",
       "entitiesRequired": "両エンティティが必要です",
+      "entitiesMustDiffer": "始点と終点には別のエンティティを指定してください",
       "success": "リレーションを作成しました"
     },
     "mergeEntities": {
