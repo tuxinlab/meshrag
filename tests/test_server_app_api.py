@@ -19,6 +19,7 @@ Covered surface:
 """
 
 import asyncio
+import json
 import os
 import shutil
 import sys
@@ -1357,3 +1358,49 @@ def test_graph_write_busy_returns_503_with_retry_after(server_client):
     detail = resp.json()["detail"]
     assert "did not run" in detail
     assert "busy" in detail.lower()
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "payload,fragment",
+    [
+        ({"query": "a", "mode": "mix"}, "too short"),
+        ({"query": "架", "mode": "local"}, "too short"),
+        ({"query": "   ", "mode": "bypass"}, "must not be empty"),
+        ({"query": "  \t\n", "mode": "naive"}, "must not be empty"),
+    ],
+)
+def test_query_validation_refusal_reaches_the_client_as_422(server_client, payload, fragment):
+    """A validator that raises must reach the client as the refusal it is.
+
+    The query validators raise ValueError subclasses, and pydantic stores the
+    exception object itself in ``ctx.error``. The handler used to hand
+    ``exc.errors()`` straight to JSONResponse, which raised TypeError — so the
+    client got "500 Internal Server Error", and the WebUI displayed exactly
+    that, instead of why the query was refused. Model-level tests cannot see
+    this: the ValidationError is raised correctly; only the response is wrong.
+    """
+    resp = server_client.post("/query", json=payload)
+    assert resp.status_code == 422, resp.text
+    rendered = json.dumps(resp.json()["detail"], ensure_ascii=False).lower()
+    assert fragment in rendered, rendered
+
+
+@pytest.mark.offline
+def test_query_data_validation_refusal_keeps_its_envelope(server_client):
+    """/query/data answers validation errors in its own status envelope."""
+    resp = server_client.post("/query/data", json={"query": "a", "mode": "mix"})
+    assert resp.status_code == 400, resp.text
+    body = resp.json()
+    assert body["status"] == "failure"
+    assert "too short" in body["message"]
+    assert body["data"] == {} and body["metadata"] == {}
+
+
+@pytest.mark.offline
+def test_ordinary_validation_errors_stay_a_list(server_client):
+    """The encoder must not change the shape of an ordinary missing-field error."""
+    resp = server_client.post("/query", json={"mode": "mix"})
+    assert resp.status_code == 422, resp.text
+    detail = resp.json()["detail"]
+    assert isinstance(detail, list) and detail[0]["loc"][-1] == "query"

@@ -3,6 +3,7 @@ LightRAG FastAPI Server
 """
 
 from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.openapi.docs import (
@@ -470,8 +471,16 @@ def create_app(args):
                 },
             )
         else:
-            # For other endpoints, return the default FastAPI validation error
-            return JSONResponse(status_code=422, content={"detail": exc.errors()})
+            # For other endpoints, return the default FastAPI validation error.
+            # `jsonable_encoder` is not optional here: a rejection raised as a
+            # ValueError inside a validator (the RAG query minimum, the non-empty
+            # check) carries the exception object itself in `ctx.error`, which
+            # json.dumps cannot serialize — without the encoder this handler
+            # raises and the client gets a 500 in place of the 422 the refusal
+            # actually is.
+            return JSONResponse(
+                status_code=422, content={"detail": jsonable_encoder(exc.errors())}
+            )
 
     def get_cors_origins():
         """Get allowed origins from global_args
