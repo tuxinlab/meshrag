@@ -32,6 +32,7 @@ from .content_controls import (
     is_bibliography_table,
     is_hidden_inline_control,
     iter_blocks,
+    local_tag,
 )
 from .table_extractor import TableExtractor
 from .drawing_image_extractor import (
@@ -304,6 +305,24 @@ def extract_para_id(para_element) -> str:
     )
 
 
+def _outline_level_value(elem) -> int | None:
+    """Read ``w:val`` off an ``outlineLvl`` element, or ``None``.
+
+    A producer may write ``<w:outlineLvl/>`` with no value, or a value that
+    is not a number. Both are malformed but legal XML, and ``int(None)`` /
+    ``int("x")`` used to raise out of the document walker -- one bad marker
+    took the whole document FAILED. An unreadable level means "not a
+    heading", which is what a missing value means anyway.
+    """
+    raw = elem.get(
+        "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val"
+    )
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def parse_styles_outline_levels(docx_path: str) -> dict:
     """
     Parse styles.xml to extract outlineLvl definitions for each style,
@@ -353,8 +372,9 @@ def parse_styles_outline_levels(docx_path: str) -> dict:
                 if pPr is not None:
                     outline_lvl_elem = pPr.find(f"{{{ns}}}outlineLvl")
                     if outline_lvl_elem is not None:
-                        level = int(outline_lvl_elem.get(f"{{{ns}}}val"))
-                        styles_outline[style_id] = level
+                        level = _outline_level_value(outline_lvl_elem)
+                        if level is not None:
+                            styles_outline[style_id] = level
 
             # Second pass: resolve inheritance chain for styles without direct outlineLvl
             def get_outline_level(style_id: str, visited: set = None) -> int:
@@ -411,11 +431,9 @@ def get_heading_level(para_element, styles_outline_map: dict) -> int:
             "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}outlineLvl"
         )
         if outline_elem is not None:
-            level = int(
-                outline_elem.get(
-                    "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val"
-                )
-            )
+            level = _outline_level_value(outline_elem)
+            if level is None:
+                return None  # unreadable level: not a heading
             # Only 0-8 are true heading levels (9 is body text)
             if level < 9:
                 return level
@@ -475,7 +493,9 @@ def extract_text_from_run(
 
     # Extract text content from run children
     for child in run:
-        tag = child.tag.split("}")[-1]  # Remove namespace
+        # local_tag tolerates comments / processing instructions, whose
+        # tag is not a string (they are legal children of any element).
+        tag = local_tag(child)
         if tag == "t" and child.text:
             text += child.text
         elif tag in ("tab", "ptab"):
@@ -540,7 +560,7 @@ def extract_paragraph_content(
     parts = []
 
     def append_from(node) -> None:
-        tag = node.tag.split("}")[-1]
+        tag = local_tag(node)
         # Drop tracked-change deletions (w:del/w:moveFrom) and comment markers
         # (w:commentRangeStart/End, w:commentReference, w:annotationRef) so the
         # output only contains the final revised text without annotation glyphs.
@@ -562,7 +582,7 @@ def extract_paragraph_content(
             from .omml import convert_omml_to_latex
 
             for omath in node:
-                if omath.tag.split("}")[-1] == "oMath":
+                if local_tag(omath) == "oMath":
                     latex = convert_omml_to_latex(omath)
                     if latex:
                         parts.append(f"<equation>{latex}</equation>")
@@ -757,11 +777,12 @@ def _read_document_records(
     references_from = None
     for element in iter_blocks(body, _BODY_BLOCK_TAGS):
         _mark_references(records, references_from)
+        element_tag = element.tag if isinstance(element.tag, str) else ""
         is_references = in_bibliography(element) or (
-            element.tag.endswith("}tbl") and is_bibliography_table(element)
+            element_tag.endswith("}tbl") and is_bibliography_table(element)
         )
         references_from = len(records) if is_references else None
-        tag = element.tag.split("}")[-1]  # Remove namespace
+        tag = local_tag(element)
 
         if tag == "sectPr":  # Document-level section break
             resolver.reset_tracking_state()

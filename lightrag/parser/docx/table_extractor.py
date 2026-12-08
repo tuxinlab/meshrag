@@ -10,7 +10,13 @@ from docx.table import Table
 from docx.oxml.ns import qn
 from typing import List
 
-from .content_controls import is_hidden_inline_control, iter_blocks, iter_cells
+from .content_controls import (
+    WRAPPERS,
+    is_hidden_inline_control,
+    iter_blocks,
+    iter_cells,
+    local_tag,
+)
 from .ooxml import is_on
 from .drawing_image_extractor import (
     DrawingExtractionContext,
@@ -64,7 +70,7 @@ def extract_text_from_run_table(
 
     # Extract text content from run children
     for child in run_elem:
-        tag = child.tag.split("}")[-1]  # Remove namespace
+        tag = local_tag(child)
         if tag == "t" and child.text:
             text += child.text
         elif tag in ("tab", "ptab"):
@@ -125,7 +131,7 @@ def extract_paragraph_content_table(
     parts = []
 
     def append_from(node) -> None:
-        tag = node.tag.split("}")[-1]
+        tag = local_tag(node)
         # Drop tracked-change deletions (w:del/w:moveFrom) and comment markers
         # (w:commentRangeStart/End, w:commentReference, w:annotationRef) so the
         # output only contains the final revised text without annotation glyphs.
@@ -151,7 +157,7 @@ def extract_paragraph_content_table(
             from .omml import convert_omml_to_latex
 
             for omath in node:
-                if omath.tag.split("}")[-1] == "oMath":
+                if local_tag(omath) == "oMath":
                     latex = convert_omml_to_latex(omath)
                     if latex:
                         parts.append(f"<equation>{latex}</equation>")
@@ -193,7 +199,7 @@ def _extract_cell_features(tc, qn_func, style_attributes, styles_outline) -> tup
     texts = []
     max_size = None
     has_outline = False
-    for para_elem in iter_blocks(tc, _PARAGRAPH_TAGS):
+    for para_elem in iter_cell_paragraphs(tc):
         phys = extract_paragraph_physical_features(para_elem, style_attributes)
         text = "".join(rf.text for rf in phys.run_features).strip()
         if text:
@@ -213,6 +219,35 @@ def _extract_cell_features(tc, qn_func, style_attributes, styles_outline) -> tup
 
 _ROW_TAGS = frozenset({qn("w:tr")})
 _PARAGRAPH_TAGS = frozenset({qn("w:p")})
+_CELL_TAGS = frozenset({qn("w:p"), qn("w:tbl")})
+
+
+def iter_cell_paragraphs(tc):
+    """Yield the paragraphs of a cell, including those of a nested table.
+
+    Word lays out tables inside table cells routinely (a form, a spec sheet,
+    a price matrix). ``iter_blocks(tc, {w:p})`` treats a nested ``w:tbl`` as
+    an opaque child and yields nothing from it, so every paragraph and image
+    in that nested table vanished from the cell without a warning. Walking
+    both tags keeps that text in the cell's own text.
+    """
+    for child in tc:
+        if child.tag == qn("w:p"):
+            yield child
+        elif child.tag == qn("w:tbl"):
+            for tr in iter_blocks(child, _ROW_TAGS):
+                for nested_tc, _hidden in iter_cells(tr):
+                    yield from iter_cell_paragraphs(nested_tc)
+        elif child.tag in WRAPPERS:
+            # iter_blocks already descends wrappers, so one pass returns both
+            # paragraphs and nested tables in document order.
+            for element in iter_blocks(child, _CELL_TAGS):
+                if element.tag == qn("w:p"):
+                    yield element
+                else:
+                    for tr in iter_blocks(element, _ROW_TAGS):
+                        for nested_tc, _hidden in iter_cells(tr):
+                            yield from iter_cell_paragraphs(nested_tc)
 
 
 def _grid_count(node, minimum: int) -> int:
@@ -234,6 +269,26 @@ def _grid_before(tr) -> int:
     """Return how many leading grid columns a ``w:tr`` leaves without a cell."""
     tr_pr = tr.find(qn("w:trPr"))
     return _grid_count(tr_pr.find(qn("w:gridBefore")) if tr_pr is not None else None, 0)
+
+
+def _widest_row_cell_count(tbl) -> int:
+    """The number of grid columns the widest row of ``tbl`` needs.
+
+    Used when ``w:tblGrid`` is absent or empty: each cell takes at least one
+    column, a ``w:gridSpan`` takes as many as it declares, and ``w:gridBefore``
+    adds the leading columns the row leaves empty.
+    """
+    widest = 0
+    for tr in iter_blocks(tbl, _ROW_TAGS):
+        used = _grid_before(tr)
+        for tc, _hidden in iter_cells(tr):
+            tc_pr = tc.find(qn("w:tcPr"))
+            span = _grid_count(
+                tc_pr.find(qn("w:gridSpan")) if tc_pr is not None else None, 1
+            )
+            used += span
+        widest = max(widest, used)
+    return widest
 
 
 class TableExtractor:
@@ -330,11 +385,18 @@ class TableExtractor:
         tbl = table._tbl
         collect_features = style_attributes is not None
 
-        # Get number of columns from tblGrid
+        # Get number of columns from tblGrid. Word always writes one, but a
+        # producer that omits it must not cost the table: a table with cells
+        # and no grid used to come back as ``rows: []``, which the caller then
+        # dropped -- taking the table's text out of the document with only a
+        # paraId warning to show for it. Fall back to the widest row instead.
         tbl_grid = tbl.find(qn("w:tblGrid"))
         num_cols = 0
         if tbl_grid is not None:
             num_cols = len(tbl_grid.findall(qn("w:gridCol")))
+
+        if num_cols == 0:
+            num_cols = _widest_row_cell_count(tbl)
 
         if num_cols == 0:
             return {
@@ -423,7 +485,7 @@ class TableExtractor:
                         # Only the paraIds: extracting would still export its
                         # images (against the shared image budget) and count
                         # its list items.
-                        for para_elem in iter_blocks(tc, _PARAGRAPH_TAGS):
+                        for para_elem in iter_cell_paragraphs(tc):
                             para_id_attr = para_elem.get(
                                 "{http://schemas.microsoft.com/office/word/2010/wordml}paraId"
                             )
@@ -434,7 +496,7 @@ class TableExtractor:
                     elif numbering_resolver is not None:
                         # Extract text with numbering labels and superscript/subscript markup
                         cell_paragraphs = []
-                        for para_elem in iter_blocks(tc, _PARAGRAPH_TAGS):
+                        for para_elem in iter_cell_paragraphs(tc):
                             # Capture paraId from each paragraph
                             para_id_attr = para_elem.get(
                                 "{http://schemas.microsoft.com/office/word/2010/wordml}paraId"
@@ -470,7 +532,7 @@ class TableExtractor:
                         # Fallback to simple text extraction with format preservation
                         # Cannot use cell.text here, must extract from XML
                         para_texts = []
-                        for para_elem in iter_blocks(tc, _PARAGRAPH_TAGS):
+                        for para_elem in iter_cell_paragraphs(tc):
                             # Capture paraId from each paragraph
                             para_id_attr = para_elem.get(
                                 "{http://schemas.microsoft.com/office/word/2010/wordml}paraId"
@@ -505,7 +567,7 @@ class TableExtractor:
                 elif is_vmerge_continue:
                     # The continuation's own paraIds bound the range (uuid_end),
                     # whether or not a merge still reaches it.
-                    for para_elem in iter_blocks(tc, _PARAGRAPH_TAGS):
+                    for para_elem in iter_cell_paragraphs(tc):
                         para_id_attr = para_elem.get(
                             "{http://schemas.microsoft.com/office/word/2010/wordml}paraId"
                         )
@@ -524,11 +586,18 @@ class TableExtractor:
                 if hidden:
                     cell_text = ""
 
-                # Place content at starting grid position only
-                if grid_col < num_cols:
-                    row_data[grid_col] = cell_text
-                    row_para_ids[grid_col] = cell_para_id
-                    row_para_ids_end[grid_col] = cell_para_id_end
+                # Place content at starting grid position only. A row that
+                # carries more cells than the declared grid (a producer that
+                # under-declares w:tblGrid, or a gridSpan overflow) keeps them:
+                # the row is widened rather than losing the cells. Dropping
+                # them was silent text loss.
+                while grid_col >= len(row_data):
+                    row_data.append("")
+                    row_para_ids.append(None)
+                    row_para_ids_end.append(None)
+                row_data[grid_col] = cell_text
+                row_para_ids[grid_col] = cell_para_id
+                row_para_ids_end[grid_col] = cell_para_id_end
 
                 # Move grid position by gridSpan
                 grid_col += grid_span
@@ -537,6 +606,14 @@ class TableExtractor:
             # short row), ends the merge in its column, even when empty.
             for col in [col for col in vmerge_content if col not in merged_cols]:
                 del vmerge_content[col]
+
+            # Rows are padded to the table's width so a wide row does not
+            # make the JSON rows ragged.
+            if len(row_data) > num_cols:
+                num_cols = len(row_data)
+            for row in (row_data, row_para_ids, row_para_ids_end):
+                while len(row) < num_cols:
+                    row.append("" if row is row_data else None)
 
             grid.append(row_data)
             para_ids_grid.append(row_para_ids)

@@ -29,6 +29,21 @@ from docx.oxml.ns import qn
 
 from .ooxml import is_on
 
+
+def local_tag(node) -> str:
+    """The local name of ``node``'s tag, or ``""`` when it has none.
+
+    Comments and processing instructions are legal children of any element,
+    and lxml represents their ``tag`` as a factory function, not a string.
+    Producers other than Word do emit them, so every walker that splits
+    ``node.tag`` has to tolerate them; one that does not raises
+    ``AttributeError`` and takes the whole document down with it. ``""``
+    matches no OOXML tag, so such a node simply yields nothing.
+    """
+    tag = node.tag
+    return tag.split("}")[-1] if isinstance(tag, str) else ""
+
+
 # A content control keeps its content in w:sdtContent; custom XML markup
 # wraps it directly.
 WRAPPERS = frozenset({qn("w:sdt"), qn("w:sdtContent"), qn("w:customXml")})

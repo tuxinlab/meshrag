@@ -55,6 +55,10 @@ from lightrag.sidecar.ir import (
 
 _TABLE_TAG_RE = re.compile(r"<table>(.*?)</table>", re.DOTALL)
 _EQUATION_TAG_RE = re.compile(r"<equation>(.*?)</equation>", re.DOTALL)
+# ``{{TBL:tb1}}`` / ``{{EQ:eq1}}`` / ``{{IMG:img1}}`` examples are plausible
+# in a document that explains the format, so they are reserved before any
+# real placeholder is handed out.
+_PLACEHOLDER_TOKEN_RE = re.compile(r"\{\{(TBL|EQ|EQI|IMG):([^{}]+)\}\}")
 
 
 def _normalize_dimension(rows_value: Any) -> tuple[int, int]:
@@ -65,10 +69,24 @@ def _normalize_dimension(rows_value: Any) -> tuple[int, int]:
     return num_rows, num_cols
 
 
-def _placeholder_keyspace() -> Callable[[str], str]:
-    """Return a fresh counter producing ``{prefix}{N}`` keys (1-indexed)."""
+def _placeholder_keyspace(reserved: set[str] = frozenset()) -> Callable[[str], str]:
+    """Return a key generator producing ``{prefix}{N}`` keys (1-indexed).
+
+    ``reserved`` holds tokens the author wrote in the document text itself.
+    A table whose body literally reads ``{{TBL:tb1}}`` must keep that text:
+    generating the same key for a real table would replace the author's
+    words with the table tag. Skipping reserved keys keeps both. (The
+    markdown builder reserves these the same way.)
+    """
     counter = itertools.count(1)
-    return lambda prefix: f"{prefix}{next(counter)}"
+
+    def next_key(prefix: str) -> str:
+        while True:
+            key = f"{prefix}{next(counter)}"
+            if key not in reserved:
+                return key
+
+    return next_key
 
 
 def _safe_asset_ref_from_path(path_val: str, asset_prefix: str) -> str | None:
@@ -255,7 +273,13 @@ class NativeDocxIRBuilder:
         asset_dir_name: str,
         parse_metadata: dict[str, Any] | None = None,
     ) -> IRDoc:
-        next_key = _placeholder_keyspace()
+        # Tokens the author wrote in the body are not ours to allocate.
+        reserved = {
+            match.group(2)
+            for block in blocks
+            for match in _PLACEHOLDER_TOKEN_RE.finditer(block.get("content") or "")
+        }
+        next_key = _placeholder_keyspace(reserved)
         ir_blocks: list[IRBlock] = []
         assets: list[AssetSpec] = []
         seen_asset_refs: set[str] = set()
