@@ -106,6 +106,18 @@ class PipelineCancelledException(Exception):
         self.message = message
 
 
+class GraphWriteBusyError(RuntimeError):
+    """An admin graph write gave up waiting for the ingestion pipeline.
+
+    The single-writer graph backends (NetworkX) cannot accept an admin mutation
+    while the pipeline holds its in-memory batch: the admin commit would make
+    the pipeline's next read reload from disk and silently drop the merge it had
+    already applied. The admin write therefore waits for the pipeline to go
+    idle, and raises this once that wait exceeds its budget. Retryable — the
+    caller should ask the user to try again after ingestion finishes.
+    """
+
+
 class ChunkTokenLimitExceededError(ValueError):
     """Raised when a chunk exceeds the configured token limit."""
 

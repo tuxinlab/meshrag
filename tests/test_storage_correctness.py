@@ -297,3 +297,152 @@ class TestNanoDeferredDeletes:
             assert all(row["__id__"] not in victims for row in remaining)
 
         asyncio.run(run())
+
+
+@pytest.mark.offline
+class TestAdminWriteGateWaitsForPipeline:
+    """The admin gate must actually serialise against ingestion.
+
+    The gate used to take only ``graph_admin_write``, a lock no ingestion path
+    ever acquires, so an admin commit could still land between a pipeline
+    batch's merge and its commit — exactly the interleaving the gate documents
+    as its reason to exist. These tests pin the second half: the gate waits for
+    ``pipeline_status["busy"]`` to clear, and gives up with a retryable error
+    instead of blocking a request forever.
+    """
+
+    @staticmethod
+    def _rag(tmp_path, workspace="gate"):
+        from lightrag.lightrag import LightRAG
+        from lightrag.utils import Tokenizer
+
+        class _Tok:
+            def encode(self, content):
+                return [ord(c) for c in content]
+
+            def decode(self, tokens):
+                return "".join(chr(t) for t in tokens)
+
+        async def _llm(*args, **kwargs):
+            return "ok"
+
+        return LightRAG(
+            working_dir=str(tmp_path / "rag"),
+            # pipeline_status lives in process-wide shared storage keyed by
+            # workspace, so each test needs its own or it inherits the previous
+            # test's busy flag.
+            workspace=workspace,
+            llm_model_func=_llm,
+            embedding_func=_embedding_func(8, "gate-model"),
+            tokenizer=Tokenizer("t", _Tok()),
+            max_parallel_insert=1,
+        )
+
+    def test_gate_waits_until_pipeline_goes_idle(self, tmp_path, monkeypatch):
+        from lightrag.kg.shared_storage import (
+            get_namespace_data,
+            get_namespace_lock,
+            initialize_pipeline_status,
+            initialize_share_data,
+        )
+
+        initialize_share_data()
+
+        async def run():
+            rag = self._rag(tmp_path, workspace="gate-waits")
+            await rag.initialize_storages()
+            try:
+                await initialize_pipeline_status(workspace=rag.workspace)
+                status = await get_namespace_data(
+                    "pipeline_status", workspace=rag.workspace
+                )
+                lock = get_namespace_lock(
+                    "pipeline_status", workspace=rag.workspace
+                )
+                async with lock:
+                    status["busy"] = True
+
+                # Release the pipeline shortly after the gate starts waiting.
+                async def release():
+                    await asyncio.sleep(0.3)
+                    async with lock:
+                        status["busy"] = False
+
+                releaser = asyncio.create_task(release())
+                entered_at = asyncio.get_running_loop().time()
+                async with rag._admin_write_gate("test_op"):
+                    elapsed = asyncio.get_running_loop().time() - entered_at
+                await releaser
+
+                # It cannot have entered the body while the pipeline was busy.
+                assert elapsed >= 0.25, f"gate did not wait (elapsed={elapsed:.2f}s)"
+            finally:
+                await rag.finalize_storages()
+
+        asyncio.run(run())
+
+    def test_gate_raises_retryable_error_when_pipeline_stays_busy(
+        self, tmp_path, monkeypatch
+    ):
+        from lightrag.exceptions import GraphWriteBusyError
+        from lightrag.kg.shared_storage import (
+            get_namespace_data,
+            get_namespace_lock,
+            initialize_pipeline_status,
+            initialize_share_data,
+        )
+
+        initialize_share_data()
+        # A tiny budget keeps the test fast; the gate reads it at call time.
+        monkeypatch.setenv("GRAPH_ADMIN_WAIT_SECONDS", "0.3")
+
+        async def run():
+            rag = self._rag(tmp_path, workspace="gate-busy")
+            await rag.initialize_storages()
+            try:
+                await initialize_pipeline_status(workspace=rag.workspace)
+                status = await get_namespace_data(
+                    "pipeline_status", workspace=rag.workspace
+                )
+                lock = get_namespace_lock(
+                    "pipeline_status", workspace=rag.workspace
+                )
+                async with lock:
+                    status["busy"] = True
+
+                with pytest.raises(GraphWriteBusyError) as exc:
+                    async with rag._admin_write_gate("test_op"):
+                        pytest.fail("gate body must not run while the pipeline is busy")
+
+                # The message has to say what to do, since the UI surfaces it.
+                assert "retry" in str(exc.value).lower()
+            finally:
+                await rag.finalize_storages()
+
+        asyncio.run(run())
+
+    def test_gate_does_not_wait_when_pipeline_was_never_initialised(self, tmp_path):
+        """No pipeline_status means no pipeline can be running, so no wait.
+
+        Embedded callers and tests drive the graph without ever starting the
+        ingestion pipeline. Letting PipelineNotInitializedError escape the gate
+        (or waiting the full budget for a pipeline that cannot exist) would
+        break every admin write in that setup.
+        """
+        from lightrag.kg.shared_storage import initialize_share_data
+
+        initialize_share_data()
+
+        async def run():
+            rag = self._rag(tmp_path, workspace="gate-fresh")
+            # Constructing LightRAG builds the NetworkX storage, so the gate
+            # applies; pipeline_status stays uninitialised on purpose.
+            assert rag._admin_write_gate_required() is True
+
+            entered_at = asyncio.get_running_loop().time()
+            async with rag._admin_write_gate("test_op"):
+                pass
+            elapsed = asyncio.get_running_loop().time() - entered_at
+            assert elapsed < 1.0, f"gate waited without a pipeline ({elapsed:.2f}s)"
+
+        asyncio.run(run())

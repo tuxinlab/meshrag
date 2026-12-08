@@ -39,13 +39,17 @@ const WorkerLayoutControl = ({ layout, autoRunFor, mainLayout }: ExtendedWorkerL
   const animationTimerRef = useRef<number | null>(null)
   const { t } = useTranslation()
 
-  // Function to update node positions using the layout algorithm
-  const updatePositions = useCallback(() => {
-    if (!sigma) return
+  // Function to update node positions using the layout algorithm.
+  // Returns false when the update failed, so the caller can stop the timer and
+  // clear the running indicator. It deliberately does not touch React state:
+  // it is also called synchronously from the effect body, where a setState
+  // would cascade.
+  const updatePositions = useCallback((): boolean => {
+    if (!sigma) return true
 
     try {
       const graph = sigma.getGraph()
-      if (!graph || graph.order === 0) return
+      if (!graph || graph.order === 0) return true
 
       // Use mainLayout to get positions, similar to refreshLayout function
       // console.log('Getting positions from mainLayout')
@@ -53,29 +57,38 @@ const WorkerLayoutControl = ({ layout, autoRunFor, mainLayout }: ExtendedWorkerL
 
       // Animate nodes to new positions
       // console.log('Updating node positions with layout algorithm')
-      animateNodes(graph, positions, { duration: 300 }) // Reduced duration for more frequent updates
+      animateNodes(graph, positions, { duration: 300 }) // Reduced duration to create overlapping animations for smoother transitions
+      return true
     } catch (error) {
       console.error('Error updating positions:', error)
-      // Stop the timer but leave UI state alone: this runs inside the interval
-      // callback, and setting state from there (via the effect that armed the
-      // timer) is exactly the cascade the lint rule forbids. The visibility
-      // effect below notices the cleared timer ref and stops the spinner.
-      if (animationTimerRef.current) {
-        window.clearInterval(animationTimerRef.current)
-        animationTimerRef.current = null
-      }
+      return false
     }
   }, [sigma, mainLayout])
+
+  /** Stop the animation timer and clear the running indicator. */
+  const stopAnimation = useCallback(() => {
+    if (animationTimerRef.current) {
+      window.clearInterval(animationTimerRef.current)
+      animationTimerRef.current = null
+    }
+    setIsRunning(false)
+  }, [])
+
+  /** Arm the interval, stopping it again if a position update throws. */
+  const startInterval = useCallback(() => {
+    animationTimerRef.current = window.setInterval(() => {
+      if (!updatePositions()) {
+        stopAnimation()
+      }
+    }, 200) // Reduced interval to create overlapping animations for smoother transitions
+  }, [updatePositions, stopAnimation])
 
   // Improved click handler that uses our own animation timer
   const handleClick = useCallback(() => {
     if (isRunning) {
       // Stop the animation
       console.log('Stopping layout animation')
-      if (animationTimerRef.current) {
-        window.clearInterval(animationTimerRef.current)
-        animationTimerRef.current = null
-      }
+      stopAnimation()
 
       // Try to kill the layout algorithm if it's running
       try {
@@ -89,8 +102,6 @@ const WorkerLayoutControl = ({ layout, autoRunFor, mainLayout }: ExtendedWorkerL
       } catch (error) {
         console.error('Error stopping layout algorithm:', error)
       }
-
-      setIsRunning(false)
     } else {
       // Start the animation
       console.log('Starting layout animation')
@@ -99,9 +110,7 @@ const WorkerLayoutControl = ({ layout, autoRunFor, mainLayout }: ExtendedWorkerL
       updatePositions()
 
       // Set up interval for continuous updates
-      animationTimerRef.current = window.setInterval(() => {
-        updatePositions()
-      }, 200) // Reduced interval to create overlapping animations for smoother transitions
+      startInterval()
 
       setIsRunning(true)
 
@@ -109,9 +118,7 @@ const WorkerLayoutControl = ({ layout, autoRunFor, mainLayout }: ExtendedWorkerL
       setTimeout(() => {
         if (animationTimerRef.current) {
           console.log('Auto-stopping layout animation after 3 seconds')
-          window.clearInterval(animationTimerRef.current)
-          animationTimerRef.current = null
-          setIsRunning(false)
+          stopAnimation()
 
           // Try to stop the layout algorithm
           try {
@@ -126,7 +133,7 @@ const WorkerLayoutControl = ({ layout, autoRunFor, mainLayout }: ExtendedWorkerL
         }
       }, 3000)
     }
-  }, [isRunning, layout, updatePositions])
+  }, [isRunning, layout, updatePositions, startInterval, stopAnimation])
 
   /**
    * Init component when Sigma or component settings change.
@@ -152,10 +159,8 @@ const WorkerLayoutControl = ({ layout, autoRunFor, mainLayout }: ExtendedWorkerL
       updatePositions()
 
       // Set up interval for continuous updates. The callback only moves node
-      // positions; it never touches React state, so it cannot cascade.
-      animationTimerRef.current = window.setInterval(() => {
-        updatePositions()
-      }, 200) // Reduced interval to create overlapping animations for smoother transitions
+      // positions; a failed update stops the timer and clears the indicator.
+      startInterval()
 
       // Reflect that the timer is now live. Safe here: the interval above is
       // already armed and `isRunning` is not one of this effect's dependencies,
@@ -167,11 +172,7 @@ const WorkerLayoutControl = ({ layout, autoRunFor, mainLayout }: ExtendedWorkerL
       if (autoRunFor > 0) {
         timeout = window.setTimeout(() => {
           console.log('Auto-stopping layout animation after timeout')
-          if (animationTimerRef.current) {
-            window.clearInterval(animationTimerRef.current)
-            animationTimerRef.current = null
-          }
-          setIsRunning(false)
+          stopAnimation()
         }, autoRunFor)
       }
     }
@@ -188,7 +189,7 @@ const WorkerLayoutControl = ({ layout, autoRunFor, mainLayout }: ExtendedWorkerL
       }
       setIsRunning(false)
     }
-  }, [autoRunFor, sigma, updatePositions])
+  }, [autoRunFor, sigma, updatePositions, startInterval, stopAnimation])
 
   return (
     <Button

@@ -28,7 +28,11 @@ from typing import (
     Union,
 )
 from lightrag.prompt import PROMPTS
-from lightrag.exceptions import PipelineCancelledException
+from lightrag.exceptions import (
+    GraphWriteBusyError,
+    PipelineCancelledException,
+    PipelineNotInitializedError,
+)
 from lightrag.constants import (
     DEFAULT_MAX_GLEANING,
     DEFAULT_FORCE_LLM_SUMMARY_ON_MERGE,
@@ -136,6 +140,12 @@ load_dotenv(dotenv_path=".env", override=False)
 # TODO: TO REMOVE @Yannick
 config = configparser.ConfigParser()
 config.read("config.ini", "utf-8")
+
+# How long an admin graph write waits for the ingestion pipeline to go idle
+# before giving up. A large batch can hold the pipeline for minutes, but a
+# request must not look like a hang, so the gate raises GraphWriteBusyError
+# (retryable) past this point. Override with GRAPH_ADMIN_WAIT_SECONDS.
+DEFAULT_GRAPH_ADMIN_WAIT_SECONDS = 30.0
 
 
 def _chunk_fields_from_status_doc(
@@ -4562,6 +4572,15 @@ class LightRAG(_RoleLLMMixin):
         graph = getattr(self, "chunk_entity_relation_graph", None)
         return bool(getattr(graph, "requires_single_writer", False))
 
+    @staticmethod
+    def _admin_gate_wait_seconds() -> float:
+        """Read the admin-gate wait budget from the environment at call time."""
+        from lightrag.utils import get_env_value
+
+        return get_env_value(
+            "GRAPH_ADMIN_WAIT_SECONDS", DEFAULT_GRAPH_ADMIN_WAIT_SECONDS, float
+        )
+
     @asynccontextmanager
     async def _admin_write_gate(self, operation: str):
         """Serialize an admin graph write against its peers and the pipeline.
@@ -4585,16 +4604,65 @@ class LightRAG(_RoleLLMMixin):
             return
 
         from lightrag.kg.shared_storage import (
+            get_namespace_data,
             get_namespace_lock,
         )
 
         admin_lock = get_namespace_lock("graph_admin_write", workspace=self.workspace)
+        pipeline_status_lock = get_namespace_lock(
+            "pipeline_status", workspace=self.workspace
+        )
 
         async with admin_lock:
             logger.debug(
                 f"[{self.workspace}] Admin graph write '{operation}' holds the "
                 f"single-writer gate"
             )
+            # The admin lock only serialises admin writers against each other.
+            # The ingestion pipeline never takes it, so without this second
+            # wait an admin commit can still land between a pipeline batch's
+            # merge and its commit — the very interleaving described above.
+            # Hold the admin lock while waiting so two admin writes cannot
+            # both queue up and then run back-to-back into a fresh batch.
+            #
+            # A workspace whose pipeline_status was never initialised cannot
+            # have a pipeline running, so there is nothing to wait for. This
+            # matters for embedded callers and tests that use the graph without
+            # ever starting the ingestion pipeline: blocking there would fail
+            # every admin write after the wait budget for no reason.
+            try:
+                pipeline_status = await get_namespace_data(
+                    "pipeline_status", workspace=self.workspace
+                )
+            except PipelineNotInitializedError:
+                pipeline_status = None
+
+            waited = False
+            waited_seconds = 0.0
+            while pipeline_status is not None:
+                async with pipeline_status_lock:
+                    busy = bool(pipeline_status.get("busy"))
+                if not busy:
+                    break
+                if waited_seconds >= self._admin_gate_wait_seconds():
+                    # A large ingestion run can hold the pipeline for minutes.
+                    # Blocking the request indefinitely would look like a hang,
+                    # so give up with a retryable error instead of mutating the
+                    # graph underneath a running batch.
+                    raise GraphWriteBusyError(
+                        f"Knowledge graph is busy with ingestion; retry "
+                        f"'{operation}' once it finishes (waited "
+                        f"{waited_seconds:.0f}s)"
+                    )
+                if not waited:
+                    waited = True
+                    logger.info(
+                        f"[{self.workspace}] Admin graph write '{operation}' is "
+                        f"waiting for the ingestion pipeline to finish before "
+                        f"touching the graph"
+                    )
+                await asyncio.sleep(0.2)
+                waited_seconds += 0.2
             try:
                 yield
             except BaseException:
