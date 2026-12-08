@@ -779,6 +779,22 @@ def _character_split_text(
     return [p["content"] for p in pieces if p.get("content")]
 
 
+def _character_split_table_or_keep(
+    table_text: str, tokenizer: Tokenizer, *, target_max: int
+) -> list[str]:
+    """Character-split a table, unless it carries a drawing.
+
+    A ``<drawing .../>`` tag and the ``[Image: ...]`` description appended to
+    it are one unit. A character split put a truncated tag in one chunk and the
+    description in the next, so the image lost its owner and the tag became
+    unreadable. Such a table is returned whole: an oversize chunk costs budget,
+    a broken image reference costs the content.
+    """
+    if "<drawing " in table_text:
+        return [table_text]
+    return _character_split_text(table_text, tokenizer, target_max=target_max)
+
+
 def _split_table_text(
     table_text: str,
     *,
@@ -840,7 +856,9 @@ def _split_table_text(
     """
     match = _TABLE_TAG_RE.match((table_text or "").strip())
     if not match:
-        return _character_split_text(table_text, tokenizer, target_max=target_max)
+        return _character_split_table_or_keep(
+            table_text, tokenizer, target_max=target_max
+        )
     attrs = match.group("attrs")
     body = match.group("body")
     fmt = _detect_table_format(attrs, body)
@@ -953,8 +971,15 @@ def _split_table_text(
 
     if row_chunks is None or serialize is None:
         # No row boundary available (single-row table, parse failure,
-        # unknown format) → character-fallback the whole text.
-        return _character_split_text(table_text, tokenizer, target_max=target_max)
+        # unknown format) → character-fallback the whole text -- unless the
+        # table holds a picture. A drawing tag and the ``[Image: ...]``
+        # description appended to it are one unit; a character split cut them
+        # into a truncated tag plus an ownerless description. Keeping an
+        # oversize table whole costs budget; losing the association between an
+        # image and its description costs the content.
+        return _character_split_table_or_keep(
+            table_text, tokenizer, target_max=target_max
+        )
 
     # Re-split any chunk whose wrapped form exceeds the cap before resorting to
     # character-level shredding. For non-first slices the cap is the
@@ -994,7 +1019,9 @@ def _split_table_text(
             _extract_table_id(attrs) or "<no-id>",
             target_max,
         )
-        return _character_split_text(table_text, tokenizer, target_max=target_max)
+        return _character_split_table_or_keep(
+            table_text, tokenizer, target_max=target_max
+        )
 
     pieces: list[str] = []
     pending: list[list[Any]] = list(row_chunks)

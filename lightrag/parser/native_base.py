@@ -153,7 +153,7 @@ class NativeParserBase(BaseParser):
         if llm_func is None:
             return None, [], False
 
-        from lightrag.utils import get_llm_cache_identity, use_llm_func_with_cache
+        from lightrag.utils import use_llm_func_with_cache
 
         i4_cache_disabled = not global_config.get(
             "enable_llm_cache_for_entity_extract", True
@@ -168,7 +168,6 @@ class NativeParserBase(BaseParser):
                 self.engine_name,
             )
 
-        identity = get_llm_cache_identity(global_config, "extract")
         llm_response_cache = getattr(rag, "llm_response_cache", None)
         collector: list = []
 
@@ -180,7 +179,6 @@ class NativeParserBase(BaseParser):
                 system_prompt=system_prompt,
                 cache_type="smartheading",
                 cache_keys_collector=collector,
-                llm_cache_identity=identity,
             )
             return content
 

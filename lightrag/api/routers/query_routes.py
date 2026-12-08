@@ -1596,11 +1596,15 @@ def create_query_routes(
             if isinstance(response, dict):
                 return QueryDataResponse(**response)
             else:
-                # Handle unexpected response format
+                # Handle unexpected response format. ``metadata`` is required by
+                # the model: omitting it raised a validation error, which the
+                # generic handler turned into a 500 for what is a failure the
+                # caller can act on.
                 return QueryDataResponse(
                     status="failure",
                     message="Invalid response type",
                     data={},
+                    metadata={},
                 )
         except HTTPException:
             # Validation errors (unknown model profile / external KB, unknown

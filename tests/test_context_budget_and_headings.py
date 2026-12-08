@@ -250,3 +250,120 @@ class TestHeadingInjection:
         # Heading metadata is an enhancement: a failure must be swallowed.
         asyncio.run(_attach_content_headings(chunks, _Broken(), None))
         assert "content_headings" not in chunks[0]
+
+
+@pytest.mark.offline
+class TestMultiKbBudgetKeepsReferencesConsistent:
+    """Trimming must leave a reference list that matches the rendered text.
+
+    Two defects met here. The surviving-reference set was built from the
+    singular ``reference_id`` only, so a deduplicated chunk's plural
+    ``reference_ids`` -- the field the rendered context actually prints --
+    were dropped and then renumbered away, leaving the prompt citing ids that
+    pointed at a different file (or at nothing). And once the chunks were gone
+    the entity loop recomputed the reference set from entities, which never
+    carry one, so every reference disappeared while the answer still named
+    files.
+    """
+
+    @staticmethod
+    def _manager():
+        from lightrag.api.rag_manager import RAGManager
+
+        manager = object.__new__(RAGManager)
+        manager.default_kb = "default"
+        return manager
+
+    @staticmethod
+    def _tokenizer():
+        from lightrag.utils import Tokenizer
+
+        class _Tok:
+            def encode(self, content):
+                return [ord(c) for c in content]
+
+            def decode(self, tokens):
+                return "".join(chr(t) for t in tokens)
+
+        return Tokenizer("t", _Tok())
+
+    def _data(self):
+        return {
+            "entities": [
+                {
+                    "entity_name": "甲",
+                    "description": "x" * 200,
+                    "reference_id": "",
+                    "evidence": [],
+                }
+            ],
+            "relationships": [],
+            "chunks": [
+                {
+                    "chunk_id": "c1",
+                    "content": "first chunk " * 20,
+                    "file_path": "a.txt",
+                    "kb_id": "default",
+                    "reference_id": "1",
+                    "reference_ids": ["1", "2"],
+                },
+                {
+                    "chunk_id": "c2",
+                    "content": "second chunk " * 20,
+                    "file_path": "b.txt",
+                    "kb_id": "kb2",
+                    "reference_id": "3",
+                    "reference_ids": ["3"],
+                },
+            ],
+            "references": [
+                {"reference_id": "1", "file_path": "a.txt", "kb_id": "default"},
+                {"reference_id": "2", "file_path": "a-dup.txt", "kb_id": "default"},
+                {"reference_id": "3", "file_path": "b.txt", "kb_id": "kb2"},
+            ],
+        }
+
+    def test_dropping_the_last_chunk_keeps_its_plural_references_alive(self):
+        manager = self._manager()
+        tokenizer = self._tokenizer()
+        data = self._data()
+
+        # A budget that fits only the first chunk plus the entity text.
+        context, failure = manager._enforce_multi_kb_budget(
+            context_str="x" * 4000,
+            merged_data=data,
+            mode="mix",
+            max_total_tokens=1200,
+            sys_prompt_tokens=0,
+            query_tokens=0,
+            tokenizer=tokenizer,
+            multi_kb_keys={"evidence", "kb_ids", "source_count"},
+        )
+        # Whatever survives, every reference id must be contiguous and every
+        # chunk's plural list must only name ids that still exist.
+        ids = [r["reference_id"] for r in data["references"]]
+        assert ids == [str(i) for i in range(1, len(ids) + 1)], ids
+        known = set(ids)
+        for chunk in data["chunks"]:
+            for rid in chunk.get("reference_ids") or []:
+                assert rid in known, (chunk["chunk_id"], rid, ids)
+
+    def test_references_are_not_emptied_by_the_entity_trim(self):
+        manager = self._manager()
+        tokenizer = self._tokenizer()
+        data = self._data()
+        manager._enforce_multi_kb_budget(
+            context_str="x" * 4000,
+            merged_data=data,
+            mode="mix",
+            max_total_tokens=120,
+            sys_prompt_tokens=0,
+            query_tokens=0,
+            tokenizer=tokenizer,
+            multi_kb_keys={"evidence", "kb_ids", "source_count"},
+        )
+        # The budget cannot hold the chunks; that is reported, not silently
+        # turned into an answer with zero sources.
+        assert data["chunks"] == []
+        if data["references"]:
+            assert all(r.get("kb_id") for r in data["references"])

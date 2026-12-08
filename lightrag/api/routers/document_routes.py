@@ -1372,6 +1372,15 @@ def _extract_docx(file_bytes: bytes) -> str:
     from docx.table import Table  # type: ignore
     from docx.text.paragraph import Paragraph  # type: ignore
 
+    # Refuse a package whose declared expansion is far larger than its size
+    # BEFORE python-docx starts inflating entries. The native and legacy DOCX
+    # engines already enforce this; this pre-enqueue extraction path takes the
+    # raw upload bytes and used to skip it, so a small file declaring gigabytes
+    # could exhaust memory here.
+    from lightrag.parser.docx.zip_budget import enforce_docx_decompression_budget
+
+    enforce_docx_decompression_budget(file_bytes, "<upload>")
+
     docx_file = BytesIO(file_bytes)
     doc = Document(docx_file)
 

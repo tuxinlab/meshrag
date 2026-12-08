@@ -2118,6 +2118,14 @@ class RAGManager:
             for c in chunks:
                 if c.get("reference_id"):
                     still_used.add(str(c.get("reference_id")))
+                # A deduplicated chunk carries every reference_id it absorbed
+                # in a PLURAL field. Dropping those references while the chunk
+                # body still cites them leaves the rendered context pointing at
+                # ids that were renumbered away -- or, worse, at whatever file
+                # now owns that number.
+                for extra in c.get("reference_ids") or []:
+                    if extra:
+                        still_used.add(str(extra))
             survivors = [
                 ref
                 for ref in merged_data.get("references", [])
@@ -2140,6 +2148,14 @@ class RAGManager:
                 old = holder.get("reference_id")
                 if old is not None:
                     holder["reference_id"] = old_to_new.get(str(old), "")
+                # The plural list needs the same treatment: it is what the
+                # rendered context actually prints for a deduplicated chunk.
+                plural = holder.get("reference_ids")
+                if plural:
+                    remapped = [
+                        old_to_new[str(rid)] for rid in plural if str(rid) in old_to_new
+                    ]
+                    holder["reference_ids"] = remapped
                 for ev in holder.get("evidence", []) or []:
                     old_ev = ev.get("reference_id")
                     if old_ev is not None:
@@ -2158,11 +2174,35 @@ class RAGManager:
             used = len(tokenizer.encode(context_str))
 
         if used > budget:
+            # Dropping every chunk was not enough: the entity and relationship
+            # sections are part of the rendered context, and for a wide
+            # multi-KB result they dominate it. They are ranked, so the same
+            # treatment applies -- keep the head of each list, which is what
+            # the retriever scored highest, until the context fits.
+            for key in ("relationships", "entities"):
+                items = list(merged_data.get(key, []))
+                while items and used > budget:
+                    items.pop()
+                    merged_data[key] = items
+                    # References are NOT pruned here. Only chunks carry a
+                    # ``reference_id`` in this pipeline (an entity's is an
+                    # empty string), so recomputing from the surviving lists
+                    # dropped every reference as soon as the chunks were gone
+                    # -- the answer text cited files the client was then told
+                    # did not exist. The reference set belongs to the chunks;
+                    # the chunk loop above already trimmed it.
+                    context_str = self._build_context_from_merged(
+                        merged_data, mode, multi_kb_keys
+                    )
+                    used = len(tokenizer.encode(context_str))
+
+        if used > budget:
             return (
                 context_str,
-                f"Token budget exhausted even after dropping every chunk: "
-                f"{used} tokens needed against a {budget}-token budget. Increase "
-                f"MAX_TOTAL_TOKENS or reduce the number of knowledge bases.",
+                f"Token budget exhausted even after dropping every chunk, "
+                f"entity and relationship: {used} tokens needed against a "
+                f"{budget}-token budget. Increase MAX_TOTAL_TOKENS or reduce "
+                f"the number of knowledge bases.",
             )
         return context_str, None
 

@@ -516,13 +516,33 @@ def safe_asset_filename(suggested: str) -> str:
     """
     name = Path(str(suggested).replace("\\", "/")).name
     name = "".join(c for c in name if ord(c) >= 32 and c != "\x7f").lstrip()
+    # Windows refuses < > : " | ? * in a filename, and a ZIP member may
+    # legitimately carry them (``word/media/a?b.png``). Left alone they make
+    # the writer fail with WinError 123 and take the whole parse down, so they
+    # are folded to "_".
+    name = "".join("_" if c in '<>:"|?*' else c for c in name)
     # Trailing whitespace and dots in any mix. A plain scan, not a regex: an
     # unanchored ``[\s.]+$`` retries every run start and is quadratic on a
     # long run of dots that does not reach the end (``"." * n + "x.png"``).
     end = len(name)
     while end and (name[end - 1] == "." or name[end - 1].isspace()):
         end -= 1
-    return name[:end] or "asset"
+    name = name[:end] or "asset"
+    # Keep the name inside the platform's limit, preserving the extension.
+    if len(name) > 150:
+        stem, dot, suffix = name.rpartition(".")
+        if dot:
+            suffix = suffix[:20]
+            stem = stem[: 150 - len(suffix) - 1]
+            name = f"{stem}.{suffix}"
+        else:
+            name = name[:150]
+        name = name or "asset"
+    return name
+
+
+# ``{{IMG:k}}`` tokens that a table body carries for pictures in its cells.
+_CELL_DRAWING_RE = re.compile(r"\{\{IMG:([^{}]+)\}\}")
 
 
 def _render_block_content(
@@ -552,8 +572,19 @@ def _render_block_content(
             # docx). Sidecar entry's ``content`` field still gets the
             # canonical ``table_body_for_rows`` encoding via
             # ``_table_item_dict``.
+            #
+            # A body may hold ``{{IMG:k}}`` for a picture inside a cell: the
+            # native adapter registers those as drawings of this block, but
+            # the placeholder sits in the table text, so it has to be expanded
+            # here or the drawing is reported as an orphan and its sidecar
+            # entry dropped.
             fmt = "json" if table.rows is not None else "html"
-            return render_table_tag(tb_id, fmt, table.body_override)
+            body = table.body_override
+            for drawing_key in set(_CELL_DRAWING_RE.findall(body)):
+                body = body.replace(
+                    f"{{{{IMG:{drawing_key}}}}}", _drawing(drawing_key)
+                )
+            return render_table_tag(tb_id, fmt, body)
         if table.rows is not None:
             return render_table_tag(tb_id, "json", table_body_for_rows(table.rows))
         return render_table_tag(tb_id, "html", table.html or "")

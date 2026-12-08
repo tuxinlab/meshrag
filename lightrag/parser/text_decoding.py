@@ -29,8 +29,11 @@ def decode_text_bytes(data: bytes) -> str:
 
     - The BOM selects the codec and is dropped from the result; a U+FEFF later
       in the text is content and is kept.
-    - Without a BOM the bytes must be UTF-8. UTF-16 / UTF-32 without a BOM is
-      not detected: guessing the byte order from the content is unreliable.
+    - Without a BOM the bytes must be UTF-8. Unicode text encoded as UTF-16 or
+      UTF-32 without a BOM is NOT silently accepted: those bytes are usually
+      valid UTF-8 full of NUL characters, so decoding them as UTF-8 "succeeds" and every
+      character comes out followed by a zero byte That is caught
+      below (NULs are not legal text) and reported as a decode error instead.
     - Raises :class:`TextDecodeError` with a message fit to show the user.
       Emptiness and other content checks are the caller's job.
     """
@@ -40,7 +43,7 @@ def decode_text_bytes(data: bytes) -> str:
             codec, label = bom_codec, bom_label
             break
     try:
-        return data.decode(codec)
+        text = data.decode(codec)
     except UnicodeDecodeError as e:
         hint = (
             " (UTF-16 and UTF-32 files are accepted only with a byte order mark)"
@@ -51,3 +54,16 @@ def decode_text_bytes(data: bytes) -> str:
             f"File is not valid {label} encoded text{hint}. Please convert it to "
             f"UTF-8 before processing: {e}"
         ) from e
+
+    if label == "UTF-8" and "\x00" in text:
+        # A NUL is not text. Its presence in a byte stream that decoded
+        # cleanly as UTF-8 is the signature of UTF-16/32 written without a
+        # BOM: every ASCII character is followed (or preceded) by a zero
+        # byte. Left alone this turns into mojibake with no headings, which
+        # the parser reports as a structurally empty document.
+        raise TextDecodeError(
+            "File is not valid UTF-8 encoded text: it contains NUL characters, "
+            "which is what UTF-16/UTF-32 text looks like without a byte order "
+            "mark. Re-encode it as UTF-8 (or add a BOM) before processing."
+        )
+    return text

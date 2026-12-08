@@ -116,6 +116,16 @@ def _safe_asset_ref_from_path(path_val: str, asset_prefix: str) -> str | None:
     return rel
 
 
+class _PlainMatch:
+    """The bit of ``re.Match`` ``replace_drawing`` uses, over a fixed string."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def group(self, index: int = 0) -> str:
+        return self._text
+
+
 @dataclass
 class _BlockBuilder:
     """Per-block scratch state for the three ``re.sub`` rewrite passes.
@@ -139,8 +149,40 @@ class _BlockBuilder:
     # used to look up the matching entry in ``block_table_headers``.
     table_position: int = 0
 
+    def _register_table_drawings(self, table_body_raw: str) -> str:
+        """Turn ``<drawing …/>`` tags inside a table body into real drawings.
+
+        The three rewrite passes run in a fixed order (table, equation,
+        drawing), and a table is replaced by its ``{{TBL:k}}`` placeholder
+        BEFORE the drawing pass looks inside it. A picture in a table cell
+        therefore stayed a raw ``<drawing>`` tag in the cell text: the asset
+        was written to disk by the extractor, but no ``drawings.json`` entry
+        existed, so image analysis never saw it and the sidecar said
+        ``drawing_file=false`` with an orphan file next to it.
+
+        The tags are rewritten here, in table order, so the drawing pass sees
+        only placeholders -- and a table can nest in another cell without
+        being confused for the outer one.
+        """
+
+        def _replace(match: "re.Match[str]") -> str:
+            # The cell text is JSON-encoded, so every quote inside the tag is
+            # a backslash-quote. ``parse_drawing_attributes`` expects a real
+            # tag, and on the escaped form it returns {} -- which silently
+            # dropped the asset path and the format. Unescape before parsing,
+            # then the placeholder goes back into the JSON body where the
+            # writer's expansion sees it.
+            raw_tag = match.group(0)
+            plain_tag = raw_tag.replace('\\"', '"')
+            placeholder = self.replace_drawing(_PlainMatch(plain_tag))
+            return placeholder
+
+        return DRAWING_TAG_PATTERN.sub(_replace, table_body_raw)
+
     def replace_table(self, match: "re.Match[str]") -> str:
-        table_body_raw = match.group(1)
+        # Collect the cell drawings first: after this method returns, the whole
+        # table (tags included) is a single placeholder.
+        table_body_raw = self._register_table_drawings(match.group(1))
         try:
             rows = json.loads(table_body_raw)
             if not isinstance(rows, list):

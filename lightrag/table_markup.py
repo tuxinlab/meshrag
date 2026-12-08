@@ -27,8 +27,13 @@ from typing import Any
 # blocks.jsonl invariants guarantee the tag has no embedded newlines.
 #
 # The body is matched non-greedily, as it is by every other reader of the tag,
-# so a body must never hold the text ``</table>``. A JSON body keeps that
-# promise through ``dumps_json_table_body`` below; write one no other way.
+# so a JSON body must never hold the text ``</table>``. That promise is kept
+# through ``dumps_json_table_body`` below; write one no other way.
+#
+# An HTML-format body is different: a ``<table>`` in HTML may contain another
+# one, and the non-greedy match stops at the INNER close tag, truncating the
+# outer table mid-row. ``parse_table_tag`` therefore walks nested tables to
+# find the real closing tag.
 TABLE_TAG_RE = re.compile(
     r"<table\s+(?P<attrs>[^>]*)>(?P<body>.*?)</table>",
     re.DOTALL,
@@ -145,6 +150,38 @@ def extract_table_id(attrs: str) -> str | None:
     return None
 
 
+# ``<table>`` with no attributes is legal and common in a nested body, so the
+# pattern must not require whitespace after the tag name.
+_OPEN_TABLE_TAG_RE = re.compile(r"<table(?:\s[^>]*)?>", re.IGNORECASE)
+
+
+def find_table_close(text: str, body_start: int) -> int | None:
+    """Index of the ``</table>`` that closes the table opened before ``body_start``.
+
+    Returns the index of the ``<`` of the closing tag, or ``None`` when the
+    table is never closed. Nested ``<table>`` elements are counted, so an
+    HTML body that legitimately contains one is matched to its own end
+    instead of stopping at the inner close tag (which truncated the outer
+    table's remaining rows).
+    """
+    depth = 1
+    pos = body_start
+    while pos < len(text):
+        open_match = _OPEN_TABLE_TAG_RE.search(text, pos)
+        close_match = _CLOSING_TABLE_TAG_RE.search(text, pos)
+        if close_match is None:
+            return None
+        if open_match is not None and open_match.start() < close_match.start():
+            depth += 1
+            pos = open_match.end()
+            continue
+        depth -= 1
+        if depth == 0:
+            return close_match.start()
+        pos = close_match.end()
+    return None
+
+
 def parse_table_tag(text: str) -> tuple[str, list[Any]] | None:
     """Parse a JSON ``<table …>{rows_json}</table>``.
 
@@ -152,10 +189,19 @@ def parse_table_tag(text: str) -> tuple[str, list[Any]] | None:
     (does not match ``TABLE_TAG_RE``, body is not JSON, or body decodes
     to something other than a list).
     """
-    match = TABLE_TAG_RE.match((text or "").strip())
+    stripped = (text or "").strip()
+    match = TABLE_TAG_RE.match(stripped)
     if not match:
         return None
     body = match.group("body")
+    # An HTML body may nest another table, in which case the non-greedy match
+    # stopped at the inner close. Re-read the body at its true depth before
+    # deciding it is not JSON.
+    open_match = _OPEN_TABLE_TAG_RE.match(stripped)
+    if open_match is not None:
+        real_close = find_table_close(stripped, open_match.end())
+        if real_close is not None:
+            body = stripped[open_match.end():real_close]
     try:
         rows = json.loads(body)
     except json.JSONDecodeError:

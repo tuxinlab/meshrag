@@ -348,9 +348,16 @@ class _RoleLLMMixin:
         )
 
     async def _shutdown_llm_wrapper(self, wrapped_func: Callable[..., object]) -> None:
+        """Drain one role's queue.
+
+        ``priority_limit_async_func_call``'s ``shutdown`` takes no arguments
+        (it always drains gracefully). Passing ``graceful=True`` raised
+        TypeError, which the callers log and move past, so no queue was ever
+        actually shut down.
+        """
         shutdown = getattr(wrapped_func, "shutdown", None)
         if callable(shutdown):
-            await shutdown(graceful=True)
+            await shutdown()
 
     def _schedule_retired_llm_queue_cleanup(
         self, wrapped_func: Callable[..., object] | None

@@ -99,6 +99,7 @@ from lightrag.operate import (
     kg_query,
     naive_query,
     rebuild_knowledge_from_chunks,
+    _role_llm_func,
 )
 from lightrag.constants import GRAPH_FIELD_SEP
 from lightrag.utils import (
@@ -899,6 +900,10 @@ class LightRAG(_RoleLLMMixin):
             )
 
         self._role_llm_states: dict[str, _RoleLLMState] = {}
+        # Retired queues are drained by a task each; the set tracks the ones
+        # still running. It is written by the role runtime, so it has to exist
+        # before the first config update.
+        self._retired_llm_queue_cleanup_tasks: set = set()
         for spec in ROLES:
             override = user_role_configs.get(spec.name)
             if override is None:
@@ -3605,8 +3610,13 @@ class LightRAG(_RoleLLMMixin):
                     on_progress=on_progress,
                 )
             elif param.mode == "bypass":
-                # Bypass mode: directly use LLM without knowledge retrieval
-                use_llm_func = param.model_func or global_config["llm_model_func"]
+                # Bypass mode: directly use LLM without knowledge retrieval.
+                # Answering is the query role's job, so a QUERY_LLM_MODEL
+                # override applies here too; reading the base function directly
+                # silently ignored it. Same selection as the retrieval paths.
+                use_llm_func = param.model_func or _role_llm_func(
+                    global_config, "query"
+                )
                 # Apply higher priority (8) to entity/relation summary tasks
                 use_llm_func = partial(use_llm_func, _priority=8)
 

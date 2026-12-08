@@ -109,6 +109,36 @@ def chunking_by_token_size(
     chunk_overlap_token_size: int = 100,
     chunk_token_size: int = 1200,
 ) -> list[dict[str, Any]]:
+    # This is the default (strategy "F") chunker and the one every path that
+    # does not pick R/V/P lands on. Its window stride is
+    # ``chunk_token_size - chunk_overlap_token_size``: with overlap equal to
+    # the size that is zero (``range() arg 3 must not be zero``), and with a
+    # larger overlap the range is empty, so the document comes back with NO
+    # chunks and is reported as processed with nothing in it.
+    #
+    # The overlap is checked where it is actually used, not up front: callers
+    # that keep the default 100 while asking for a smaller window rely on the
+    # window path never being reached for their content (a delimiter split that
+    # fits), and rejecting their arguments would break working configurations.
+    if int(chunk_token_size) < 1:
+        raise ValueError(f"chunk_token_size must be >= 1, got {chunk_token_size!r}")
+    if int(chunk_overlap_token_size) < 0:
+        raise ValueError(
+            f"chunk_overlap_token_size must be non-negative, got "
+            f"{chunk_overlap_token_size!r}"
+        )
+
+    def _window_stride() -> int:
+        """The sliding-window step, refusing one that never advances."""
+        step = int(chunk_token_size) - int(chunk_overlap_token_size)
+        if step < 1:
+            raise ValueError(
+                f"chunk_overlap_token_size ({chunk_overlap_token_size!r}) must "
+                f"be smaller than chunk_token_size ({chunk_token_size!r}); "
+                "otherwise the window never advances and no chunks are produced"
+            )
+        return step
+
     tokens = tokenizer.encode(content)
     results: list[dict[str, Any]] = []
     if split_by_character:
@@ -133,9 +163,7 @@ def chunking_by_token_size(
             for chunk in raw_chunks:
                 _tokens = tokenizer.encode(chunk)
                 if len(_tokens) > chunk_token_size:
-                    for start in range(
-                        0, len(_tokens), chunk_token_size - chunk_overlap_token_size
-                    ):
+                    for start in range(0, len(_tokens), _window_stride()):
                         chunk_content = tokenizer.decode(
                             _tokens[start : start + chunk_token_size]
                         )
@@ -153,9 +181,7 @@ def chunking_by_token_size(
                 }
             )
     else:
-        for index, start in enumerate(
-            range(0, len(tokens), chunk_token_size - chunk_overlap_token_size)
-        ):
+        for index, start in enumerate(range(0, len(tokens), _window_stride())):
             chunk_content = tokenizer.decode(tokens[start : start + chunk_token_size])
             results.append(
                 {
