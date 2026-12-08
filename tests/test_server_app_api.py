@@ -1361,6 +1361,43 @@ def test_graph_write_busy_returns_503_with_retry_after(server_client):
 
 
 @pytest.mark.offline
+def test_relation_between_an_entity_and_itself_is_a_400(server_client):
+    """A self-loop is a client error, and must not hang the request.
+
+    The relation lock is keyed on both endpoints; with them equal the server
+    used to wait forever on a lock it already held, while keeping the admin
+    write gate -- every later graph write and the ingestion of that knowledge
+    base then hung until restart. The route test pins the refusal the client
+    sees; the deadlock itself is covered on a real instance in
+    tests/test_storage_correctness.py.
+    """
+    from lightrag.utils_graph import _reject_self_loop_relation
+
+    rag = _mock_rag()
+
+    async def _create_relation(source_entity, target_entity, relation_data):
+        # LightRAG.acreate_relation delegates to this helper, whose input
+        # check runs before any lock is taken.
+        _reject_self_loop_relation(source_entity, target_entity, operation="create")
+        raise AssertionError("the request must be refused before anything is written")
+
+    rag.acreate_relation = AsyncMock(side_effect=_create_relation)
+
+    resp = server_client.post(
+        "/graph/relation/create",
+        json={
+            "kb_id": "default",
+            "source_entity": "Tesla",
+            "target_entity": "Tesla",
+            "relation_data": {"description": "d", "keywords": "k"},
+        },
+    )
+    assert resp.status_code == 400, resp.text
+    assert "self-loop" in resp.json()["detail"]
+    assert "different entities" in resp.json()["detail"]
+
+
+@pytest.mark.offline
 @pytest.mark.parametrize(
     "payload,fragment",
     [
@@ -1404,3 +1441,22 @@ def test_ordinary_validation_errors_stay_a_list(server_client):
     assert resp.status_code == 422, resp.text
     detail = resp.json()["detail"]
     assert isinstance(detail, list) and detail[0]["loc"][-1] == "query"
+
+
+@pytest.mark.offline
+def test_kb_delete_while_busy_returns_409_with_retry_after(server_client, monkeypatch):
+    """Nothing was deleted, so the answer has to invite a retry."""
+    monkeypatch.setattr(
+        MOCK_MANAGER,
+        "delete_knowledge_base",
+        AsyncMock(
+            return_value={
+                "status": "busy",
+                "message": "Knowledge base 'kb' is processing documents",
+            }
+        ),
+    )
+    resp = server_client.delete("/knowledge_bases/kb")
+    assert resp.status_code == 409, resp.text
+    assert resp.headers.get("retry-after")
+    assert resp.json()["status"] == "busy"

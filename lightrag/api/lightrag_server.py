@@ -1376,6 +1376,18 @@ def create_app(args):
                         "storage_results": result["storage_results"],
                     },
                 )
+            elif result["status"] == "busy":
+                # Ingestion is writing into the namespace this would drop.
+                # Nothing was deleted, so retrying later is the right advice.
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "status": "busy",
+                        "kb_id": kb_id,
+                        "message": result["message"],
+                    },
+                    headers={"Retry-After": "30"},
+                )
             else:
                 return JSONResponse(
                     status_code=500,

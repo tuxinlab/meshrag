@@ -150,11 +150,49 @@ class RAGManager:
             return
 
     def _evict_one_unlocked(self) -> Optional[Tuple[str, LightRAG]]:
-        """Pop least-recently used instance. Caller must hold _lock."""
+        """Pop least-recently used instance. Caller must hold _lock.
+
+        An instance with ingestion running is skipped: finalizing its storages
+        empties the shared dict the pipeline is still writing into, and that
+        namespace's data would be lost. If every cached instance is busy the
+        cache overshoots ``max_instances`` for now; the next eviction picks
+        one up once it is idle.
+        """
         if not self._instances:
             return None
-        kb_id, rag = self._instances.popitem(last=False)
-        return kb_id, rag
+        for kb_id in list(self._instances):
+            rag = self._instances[kb_id]
+            if self._pipeline_busy(kb_id, rag):
+                logger.info(
+                    f"Not evicting knowledge base '{kb_id}': ingestion is running"
+                )
+                continue
+            self._instances.move_to_end(kb_id, last=True)
+            self._instances.pop(kb_id)
+            return kb_id, rag
+        return None
+
+    @staticmethod
+    def _pipeline_busy(kb_id: str, rag: LightRAG) -> bool:
+        """Whether ingestion is running for ``kb_id``.
+
+        Read straight out of the process-wide shared dict rather than through
+        ``get_namespace_data`` (async, and the caller holds the manager lock).
+        Best effort by design: a rig without shared storage has no pipeline
+        running, and a missing status means the same.
+        """
+        try:
+            from lightrag.kg.shared_storage import _shared_dicts, get_final_namespace
+
+            if _shared_dicts is None:
+                return False
+            data = _shared_dicts.get(
+                get_final_namespace("pipeline_status", rag.workspace or "")
+            )
+            return bool(data and data.get("busy"))
+        except Exception:
+            logger.debug(f"Could not read pipeline status for '{kb_id}'", exc_info=True)
+            return False
 
     def has_knowledge_base(self, kb_id: str) -> bool:
         """Whether the knowledge base is known (registered or loaded in memory).
@@ -395,6 +433,18 @@ class RAGManager:
                 "storage_results": None,
                 "workspace_dir": None,
             }
+
+            # Ingesting right now: its pipeline writes into the very namespace
+            # this would drop, and finalizing the instance empties the dict
+            # under the live pipeline. Refused rather than executed under it.
+            loaded = self._instances.get(kb_id)
+            if loaded is not None and self._pipeline_busy(kb_id, loaded):
+                result["status"] = "busy"
+                result["message"] = (
+                    f"Knowledge base '{kb_id}' is processing documents; wait for "
+                    "the pipeline to finish before deleting it"
+                )
+                return result
 
             # ── 决定使用哪个 RAG 实例 ──
             # KB 在内存则直接复用；否则（服务重启 / LRU 淘汰后）创建临时实例，

@@ -1724,3 +1724,60 @@ class TestKBStats:
         )
 
         assert RAGManager._count_graphml_nodes(str(graph_file)) == 2
+
+
+@pytest.mark.offline
+class TestDeleteBusyKnowledgeBase:
+    """A knowledge base that is ingesting must not be deleted underneath it.
+
+    Deleting drops the storages the live pipeline is writing into, and
+    finalizing the instance empties the namespace dict the pipeline holds, so
+    its next commit writes a file missing everything it had loaded.
+    """
+
+    @pytest.mark.asyncio
+    async def test_delete_refuses_while_the_pipeline_is_busy(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from lightrag.api.rag_manager import RAGManager
+
+        mock_rag = MagicMock()
+        mock_rag.workspace = "kb1"
+        mock_rag.finalize_storages = AsyncMock()
+        mock_rag.drop_storages = AsyncMock()
+
+        manager = RAGManager(rag_factory=lambda kb_id: mock_rag)
+        manager._instances["kb1"] = mock_rag
+        manager._known_kbs.add("kb1")
+        manager._pipeline_busy = lambda kb_id, rag: True
+
+        result = await manager.delete_knowledge_base("kb1", drop_storage=True)
+
+        assert result["status"] == "busy"
+        assert "wait" in result["message"].lower()
+        mock_rag.drop_storages.assert_not_awaited()
+        assert "kb1" in manager._instances
+        assert "kb1" in manager._known_kbs
+
+    @pytest.mark.asyncio
+    async def test_delete_proceeds_once_the_pipeline_is_idle(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from lightrag.api.rag_manager import RAGManager
+
+        mock_rag = MagicMock()
+        mock_rag.workspace = "kb1"
+        mock_rag.finalize_storages = AsyncMock()
+        mock_rag.drop_storages = AsyncMock(
+            return_value={"succeeded": ["all"], "failed": []}
+        )
+
+        manager = RAGManager(rag_factory=lambda kb_id: mock_rag)
+        manager._instances["kb1"] = mock_rag
+        manager._known_kbs.add("kb1")
+        manager._pipeline_busy = lambda kb_id, rag: False
+
+        result = await manager.delete_knowledge_base("kb1", drop_storage=True)
+
+        assert result["status"] == "success"
+        assert "kb1" not in manager._instances
