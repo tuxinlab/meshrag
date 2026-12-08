@@ -36,8 +36,9 @@ MIN_RAG_QUERY_WEIGHT = 3
 # has happened: carrying U+115F over from an older per-character table cut
 # Hangul Jamo in half, so Korean medial and final jamo weighed 1.
 #
-# Keep these ranges in sync with ``lightrag_webui/src/utils/queryValidation.ts``;
-# ``test_the_frontend_range_table_matches_this_one`` enforces it.
+# Keep these ranges in sync with ``lightrag_webui/src/lib/utils.ts``;
+# ``test_the_frontend_range_table_matches_this_one`` parses that literal and
+# fails if the two tables differ.
 _WIDE_CODEPOINT_RANGES = (
     (0x1100, 0x11FF),  # Hangul Jamo
     (0x2E80, 0x33FF),  # CJK Radicals, Kangxi, Symbols, Kana, Bopomofo, Hangul

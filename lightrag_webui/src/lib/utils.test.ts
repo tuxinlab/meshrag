@@ -5,12 +5,17 @@ import { queryWeight } from './utils'
  * `queryWeight` mirrors `lightrag/query_validation.py`. If the two drift, the
  * UI either blocks a query the server would accept or lets one through only for
  * it to come back as a 400 — so these cases pin the shared contract.
+ *
+ * `test_the_frontend_range_table_matches_this_one` in
+ * `tests/test_query_validation.py` parses the WIDE_RANGES literal out of
+ * `src/lib/utils.ts` and asserts it equals the Python table, so changing one
+ * side alone fails a test instead of surfacing as a 400 in production.
  */
 describe('queryWeight', () => {
   test('counts ASCII characters one each', () => {
     expect(queryWeight('abc')).toBe(3)
-    // Whitespace carries no signal, so "what is rag" counts 9 letters.
-    expect(queryWeight('what is rag')).toBe(9)
+    // Internal whitespace counts one, matching the server: 9 letters + 2 spaces.
+    expect(queryWeight('what is rag')).toBe(11)
   })
 
   test('counts a CJK character as two', () => {
@@ -20,10 +25,10 @@ describe('queryWeight', () => {
     expect(queryWeight('知识图谱')).toBe(8)
   })
 
-  test('ignores whitespace', () => {
-    expect(queryWeight('   ')).toBe(0)
+  test('counts internal whitespace as one, like the server', () => {
+    expect(queryWeight('   ')).toBe(0) // trimmed away entirely
     expect(queryWeight(' a ')).toBe(1)
-    expect(queryWeight('a b')).toBe(2)
+    expect(queryWeight('a b')).toBe(3)
   })
 
   test('trims before measuring', () => {
@@ -47,8 +52,18 @@ describe('queryWeight', () => {
     expect(queryWeight('テスト')).toBe(6)
   })
 
-  test('counts Hangul as wide', () => {
+  test('counts Hangul syllables as wide', () => {
     expect(queryWeight('한글')).toBe(4)
+  })
+
+  test('counts Hangul Jamo as wide', () => {
+    // U+1100 starts Hangul Jamo. An earlier table ended the block early, so
+    // Korean medial and final jamo weighed one instead of two.
+    expect(queryWeight('\u1100\u1161')).toBe(4)
+  })
+
+  test('counts ideographic symbols and kana extensions as wide', () => {
+    expect(queryWeight('\u{16FE0}\u{1B000}')).toBe(4)
   })
 
   test('handles an empty string', () => {

@@ -74,8 +74,12 @@ export const createSelectors = <S extends UseBoundStore<StoreApi<object>>>(_stor
  * two because a two-character Chinese word carries roughly the same signal as a
  * three-letter English one. Blocks end where Unicode ends them, so every CJK
  * extension is covered without a per-codepoint table.
+ *
+ * Internal whitespace counts one, exactly as the server counts it. Dropping it
+ * here would let the UI accept a query the server rejects with a 400.
  */
 const WIDE_RANGES: ReadonlyArray<readonly [number, number]> = [
+  [0x1100, 0x11ff], // Hangul Jamo
   [0x2e80, 0x33ff], // CJK radicals, Kangxi, symbols, kana, bopomofo, Hangul
   [0x3400, 0x4dbf], // CJK Unified Ideographs Extension A
   [0x4e00, 0x9fff], // CJK Unified Ideographs
@@ -84,6 +88,8 @@ const WIDE_RANGES: ReadonlyArray<readonly [number, number]> = [
   [0xf900, 0xfaff], // CJK Compatibility Ideographs
   [0xfe30, 0xfe4f], // CJK Compatibility Forms
   [0xff00, 0xffee], // Halfwidth and Fullwidth Forms
+  [0x16fe0, 0x16fff], // Ideographic Symbols and Punctuation
+  [0x1aff0, 0x1b2ff], // Kana Extended-B/Supplement/Extended-A, Small Kana, Nushu
   [0x20000, 0x3fffd], // CJK planes 2 and 3 (extensions B-J and future)
 ]
 
@@ -92,8 +98,6 @@ export const queryWeight = (text: string): number => {
   for (const ch of text.trim()) {
     const code = ch.codePointAt(0) ?? 0
     const wide = WIDE_RANGES.some(([lo, hi]) => code >= lo && code <= hi)
-    // Whitespace carries no retrieval signal.
-    if (/\s/.test(ch)) continue
     weight += wide ? 2 : 1
   }
   return weight
