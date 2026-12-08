@@ -2396,6 +2396,33 @@ def _reject_empty_truncated_response(
     raise EmptyTruncatedResponseError(message)
 
 
+def strip_inline_reasoning(response: Any) -> Any:
+    """Remove an inline `` thinking...</think>`` trace from a finished answer.
+
+    ``reject_reasoning_only_answer`` only rejects an answer that is *nothing
+    but* reasoning. A model that puts its trace inline in ``content`` and then
+    answers normally passes that check -- and the trace went on to be returned
+    and cached as part of the answer, which is what a user sees as thousands of
+    characters of the model talking to itself before the actual answer.
+
+    Applied only when the text carries a paired trace, and only for a string
+    (a streaming iterator passes through untouched: its frames are chunked mid
+    trace and cannot be cleaned after the fact). The ``TruncatedResponse``
+    marker is preserved. Text with no think markup is returned unchanged.
+    """
+    if not isinstance(response, str):
+        return response
+    if "</think>" not in response:
+        return response
+    cleaned = remove_think_tags(response)
+    if not cleaned.strip() and response.strip():
+        # The stripper removed everything. Keep the original rather than turn
+        # a non-empty answer into an empty one; the caller's reasoning-only
+        # check has already had its say by this point.
+        return response
+    return cleaned
+
+
 def is_reasoning_only_answer(response: Any) -> bool:
     """Return True for a non-streaming answer that is a reasoning trace only.
 

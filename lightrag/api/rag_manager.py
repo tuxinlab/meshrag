@@ -12,6 +12,7 @@ from lightrag.utils import (
     truncate_list_by_token_size,
     process_chunks_unified,
     reject_reasoning_only_answer,
+    strip_inline_reasoning,
 )
 from lightrag.prompt import PROMPTS
 from lightrag.constants import (
@@ -797,6 +798,9 @@ class RAGManager:
         # A reasoning trace with no answer is a failed generation, not an
         # answer to return to the client.
         reject_reasoning_only_answer(response)
+        # A trace inline in the content is stripped too; it is the model
+        # thinking out loud in the answer the user reads.
+        response = strip_inline_reasoning(response)
 
         # 构建 external_answers 数据 + 合并引用
         ext_answers = [
@@ -878,6 +882,9 @@ class RAGManager:
         # A reasoning trace with no answer is a failed generation, not an
         # answer to return to the client.
         reject_reasoning_only_answer(response)
+        # A trace inline in the content is stripped too; it is the model
+        # thinking out loud in the answer the user reads.
+        response = strip_inline_reasoning(response)
 
         if param.stream:
             return {
@@ -1374,6 +1381,9 @@ class RAGManager:
         # A reasoning trace with no answer is a failed generation, not an
         # answer to return to the client.
         reject_reasoning_only_answer(response)
+        # A trace inline in the content is stripped too; it is the model
+        # thinking out loud in the answer the user reads.
+        response = strip_inline_reasoning(response)
 
         # 透传 multi_kb_get_data() 已构建的完整 metadata
         final_metadata = (

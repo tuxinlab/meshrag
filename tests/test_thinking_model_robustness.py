@@ -720,3 +720,55 @@ class TestSummaryFallback:
         description, _ = asyncio.run(run())
         assert description, "an entity must never end up with an erased description"
         assert any(fragments in description for fragments in descriptions)
+
+
+@pytest.mark.offline
+class TestInlineReasoningIsStrippedFromAnswers:
+    """A trace inline in ``content`` must not reach the user as the answer.
+
+    ``reject_reasoning_only_answer`` only rejects an answer that is NOTHING but
+    reasoning. A model that thinks inline and then answers passes that check,
+    so the trace was returned — and cached — as part of the answer: thousands
+    of characters of the model talking to itself before the real text, served
+    identically on every later query because the cache held it too.
+    """
+
+    def test_paired_trace_is_removed(self):
+        from lightrag.utils import strip_inline_reasoning
+
+        # The stripper drops everything up to the first close tag, the rule
+        # keyword extraction has always used; what matters for an answer is
+        # that the real text after the trace is what remains.
+        assert strip_inline_reasoning("intro  thinkingx</think>Conclusion.") == "Conclusion."
+        assert strip_inline_reasoning("A.</think>Answer.") == "Answer."
+        assert strip_inline_reasoning("prefix\nA.</think>Answer.") == "Answer."
+
+    def test_plain_answers_are_untouched(self):
+        from lightrag.utils import strip_inline_reasoning
+
+        for text in ("Answer.", "", "no markup at all", "a < b and c > d"):
+            assert strip_inline_reasoning(text) == text
+
+    def test_truncation_marker_survives(self):
+        from lightrag.utils import (
+            TruncatedResponse,
+            is_truncated_response,
+            strip_inline_reasoning,
+        )
+
+        cleaned = strip_inline_reasoning(TruncatedResponse("A.</think>Answer."))
+        assert cleaned == "Answer."
+        assert is_truncated_response(cleaned)
+
+    def test_a_stream_is_passed_through(self):
+        from lightrag.utils import strip_inline_reasoning
+
+        iterator = (piece for piece in ["a", "b"])
+        assert strip_inline_reasoning(iterator) is iterator
+
+    def test_an_answer_that_would_vanish_is_kept(self):
+        """Never turn a non-empty answer into an empty one here."""
+        from lightrag.utils import strip_inline_reasoning
+
+        only_trace = "a.</think>"
+        assert strip_inline_reasoning(only_trace) == only_trace

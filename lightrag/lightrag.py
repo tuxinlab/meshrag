@@ -119,6 +119,7 @@ from lightrag.utils import (
     make_relation_chunk_key,
     normalize_source_ids_limit_method,
     reject_reasoning_only_answer,
+    strip_inline_reasoning,
     flush_storages_or_raise,
 )
 from lightrag.types import KnowledgeGraph
@@ -3619,6 +3620,9 @@ class LightRAG(_RoleLLMMixin):
                 )
                 # A reasoning trace with no answer is a failed generation.
                 reject_reasoning_only_answer(response)
+                # Strip a trace the model put inline in its content; it is
+                # thinking out loud, not part of the answer.
+                response = strip_inline_reasoning(response)
                 # isinstance, not exact type: a truncated non-streaming
                 # response arrives as TruncatedResponse (a str subclass) and must
                 # not be misclassified as a streaming iterator.

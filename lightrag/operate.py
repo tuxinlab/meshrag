@@ -31,6 +31,7 @@ from lightrag.utils import (
     is_truncated_response,
     is_reasoning_only_answer,
     reject_reasoning_only_answer,
+    strip_inline_reasoning,
     pick_by_weighted_polling,
     pick_by_vector_similarity,
     process_chunks_unified,
@@ -3555,6 +3556,11 @@ async def kg_query(
         # A reasoning trace with no answer is a failed generation, not an
         # answer: reject it before it is cached and replayed as the result.
         reject_reasoning_only_answer(response)
+        # A trace INLINE in the content (models that do not use the provider's
+        # reasoning field) is stripped here: otherwise it is returned and
+        # cached as part of the answer, and every later identical query is
+        # served the model reasoning out loud.
+        response = strip_inline_reasoning(response)
 
         # A truncated answer is partial by construction; caching it would serve
         # the cut-off text to every later identical query.
@@ -5728,6 +5734,11 @@ async def naive_query(
         # A reasoning trace with no answer is a failed generation, not an
         # answer: reject it before it is cached and replayed as the result.
         reject_reasoning_only_answer(response)
+        # A trace INLINE in the content (models that do not use the provider's
+        # reasoning field) is stripped here: otherwise it is returned and
+        # cached as part of the answer, and every later identical query is
+        # served the model reasoning out loud.
+        response = strip_inline_reasoning(response)
 
         # A truncated answer is partial by construction; caching it would serve
         # the cut-off text to every later identical query.
