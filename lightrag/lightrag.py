@@ -170,6 +170,28 @@ def _chunk_fields_from_status_doc(
     return chunks_list, len(chunks_list)
 
 
+def _prune_graph_paths(value: str | None, removed: str | None) -> str | None:
+    """Drop ``removed`` from a ``<SEP>``-joined graph ``file_path`` attribute.
+
+    ``file_path`` on a node or edge is a ``<SEP>``-joined set of the documents
+    that contributed to it, like ``source_id`` is a set of chunks. When one
+    document goes, its path leaves that set — otherwise the graph keeps
+    advertising a file that is no longer in the knowledge base, and the
+    graph's per-file filter returns entities for a file nobody can open.
+
+    Returns ``None`` when the value should not be touched: no removed path,
+    a value that does not name it, or one that would become empty (an empty
+    ``file_path`` is worse than a stale one; the caller leaves it alone).
+    """
+    if not removed or not value:
+        return None
+    parts = [p for p in str(value).split(GRAPH_FIELD_SEP) if p]
+    if removed not in parts:
+        return None
+    kept = [p for p in parts if p != removed]
+    return GRAPH_FIELD_SEP.join(kept) if kept else None
+
+
 def _friendly_error_msg_for_exception(e: Exception) -> str:
     """将解析中断/失败异常映射为用户友好的中文提示。
 
@@ -3917,6 +3939,8 @@ class LightRAG(_RoleLLMMixin):
             # 1. Get the document status and related data
             doc_status_data = await self.doc_status.get_by_id(doc_id)
             file_path = doc_status_data.get("file_path") if doc_status_data else None
+            # The document whose contribution the graph attributes must lose.
+            removed_file_path = file_path
             if not doc_status_data:
                 logger.warning(f"Document {doc_id} not found")
                 return DeletionResult(
@@ -4151,6 +4175,29 @@ class LightRAG(_RoleLLMMixin):
                     elif remaining_sources != existing_sources:
                         entities_to_rebuild[node_label] = remaining_sources
                         entity_chunk_updates[node_label] = remaining_sources
+                        # The graph attribute has to lose the deleted chunks
+                        # too. ``_merge_nodes_then_upsert`` merges a rebuild
+                        # against BOTH the node's ``source_id`` and the
+                        # tracking row, so a stale attribute puts the deleted
+                        # chunk straight back and every later merge carries
+                        # a reference to a chunk that no longer exists.
+                        surviving = [
+                            source
+                            for source in (node_data.get("source_id") or "").split(
+                                GRAPH_FIELD_SEP
+                            )
+                            if source and source in remaining_sources
+                        ]
+                        updated_node = dict(node_data)
+                        updated_node["source_id"] = GRAPH_FIELD_SEP.join(surviving)
+                        surviving_paths = _prune_graph_paths(
+                            node_data.get("file_path"), removed_file_path
+                        )
+                        if surviving_paths is not None:
+                            updated_node["file_path"] = surviving_paths
+                        await self.chunk_entity_relation_graph.upsert_node(
+                            node_label, updated_node
+                        )
                     else:
                         logger.info(f"Untouch entity: {node_label}")
 
@@ -4212,6 +4259,26 @@ class LightRAG(_RoleLLMMixin):
                     elif remaining_sources != existing_sources:
                         relationships_to_rebuild[edge_tuple] = remaining_sources
                         relation_chunk_updates[edge_tuple] = remaining_sources
+                        # Same reason as for nodes: the edge's own attribute
+                        # feeds the next merge, so it has to lose the deleted
+                        # chunks here as well.
+                        surviving = [
+                            source
+                            for source in (edge_data.get("source_id") or "").split(
+                                GRAPH_FIELD_SEP
+                            )
+                            if source and source in remaining_sources
+                        ]
+                        updated_edge = dict(edge_data)
+                        updated_edge["source_id"] = GRAPH_FIELD_SEP.join(surviving)
+                        surviving_paths = _prune_graph_paths(
+                            edge_data.get("file_path"), removed_file_path
+                        )
+                        if surviving_paths is not None:
+                            updated_edge["file_path"] = surviving_paths
+                        await self.chunk_entity_relation_graph.upsert_edge(
+                            src, tgt, updated_edge
+                        )
                     else:
                         logger.info(f"Untouch relation: {edge_tuple}")
 
