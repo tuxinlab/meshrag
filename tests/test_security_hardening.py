@@ -44,6 +44,22 @@ class TestWorkspaceValidation:
             " kb",
             "kb ",
             "kb\x00x",
+            # Windows forbids these in a file name. Passing them through let
+            # every storage's makedirs fail later with WinError 267 -- a 500
+            # where the caller's id was the problem.
+            "kb:stream",
+            "kb<1>",
+            "kb|1",
+            "kb?",
+            "kb*",
+            'kb"1',
+            "kb\x01x",
+            # Reserved device names, with or without an extension.
+            "NUL",
+            "nul",
+            "COM1",
+            "lpt9",
+            "con.txt",
         ],
     )
     def test_rejects_traversal_and_aliasing(self, name):
