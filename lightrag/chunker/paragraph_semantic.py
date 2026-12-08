@@ -126,6 +126,67 @@ def _count_tokens(tokenizer: Tokenizer, text: str) -> int:
     return len(tokenizer.encode(text))
 
 
+def _character_safe_spans(tokenizer: Tokenizer, tokens: list[int]) -> list[tuple[int, int]]:
+    """Character span of every token of ``tokens``, decoded incrementally.
+
+    A BPE token may cover a fraction of a multi-byte character (``鿿`` is
+    three cl100k tokens), so a token index can fall inside a character. The
+    span of a boundary is taken from the decode of the tokens up to it: only
+    then does a slice land where a character ends. A decode that adds no
+    characters (a byte-level token may) shares the previous token's span, so
+    a boundary at such a token is still a character boundary.
+    """
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    for index in range(len(tokens)):
+        piece = tokenizer.decode(tokens[: index + 1])
+        end = max(cursor, len(piece))
+        spans.append((cursor, end))
+        cursor = end
+    return spans
+
+
+def _decode_token_range(
+    tokenizer: Tokenizer, text: str, tokens: list[int], start: int, end: int
+) -> str:
+    """Decode ``tokens[start:end]`` without emitting a partial character.
+
+    ``tokenizer.decode`` on a slice that ends inside a multi-byte character
+    yields U+FFFD, which then reaches chunk content and every stage after it.
+    The text is sliced on character boundaries taken from the full encode
+    instead, so a boundary can only fall between characters.
+    """
+    if start >= end:
+        return ""
+    spans = _character_safe_spans(tokenizer, tokens)
+    if len(spans) != len(tokens):
+        # The tokenizer is not self-consistent (encode/decode disagree on
+        # count). Fall back to the plain decode; a mismatch here is the
+        # tokenizer's problem, not something this helper can repair.
+        return tokenizer.decode(tokens[start:end])
+    char_start = spans[start][0]
+    char_end = spans[end - 1][1]
+    return text[char_start:char_end]
+
+
+def _decode_token_prefix(
+    tokenizer: Tokenizer, text: str, tokens: list[int], count: int
+) -> str:
+    """The first ``count`` tokens' text, on a character boundary."""
+    if count <= 0:
+        return ""
+    return _decode_token_range(tokenizer, text, tokens, 0, count)
+
+
+def _decode_token_suffix(
+    tokenizer: Tokenizer, text: str, tokens: list[int], count: int
+) -> str:
+    """The last ``count`` tokens' text, on a character boundary."""
+    if count <= 0:
+        return ""
+    return _decode_token_range(tokenizer, text, tokens, len(tokens) - count, len(tokens))
+
+
 def _bounded_overlap(target_max: int, chunk_overlap_token_size: int) -> int:
     """Return an overlap value safe for recursive-character splitting."""
     overlap = max(int(chunk_overlap_token_size), 0)
@@ -1177,13 +1238,17 @@ def _expand_block_with_table_splits(
             middle_start = prefix_len
             middle_end = max(middle_start, bridge_len - suffix_len)
 
-            prefix_text = (
-                tokenizer.decode(bridge_tokens[:prefix_len]) if prefix_len else ""
+            # Decode a TOKEN SLICE only through a character-boundary aware
+            # helper: a BPE token can hold part of a multi-byte character, and
+            # decoding a slice that ends mid-character emits U+FFFD. The
+            # corrupted characters would be embedded, stored and extracted
+            # from (a CJK character is three cl100k tokens, so this is the
+            # common case for Chinese text, not an edge case).
+            prefix_text = _decode_token_prefix(
+                tokenizer, bridge_text, bridge_tokens, prefix_len
             )
-            suffix_text = (
-                tokenizer.decode(bridge_tokens[bridge_len - suffix_len :])
-                if suffix_len
-                else ""
+            suffix_text = _decode_token_suffix(
+                tokenizer, bridge_text, bridge_tokens, suffix_len
             )
             # The standalone middle block keeps R-style overlap with the text
             # that went left (into the previous table block) and right (into the
@@ -1195,7 +1260,7 @@ def _expand_block_with_table_splits(
             mid_lo = max(0, middle_start - context_overlap)
             mid_hi = min(bridge_len, middle_end + context_overlap)
             middle_text = (
-                tokenizer.decode(bridge_tokens[mid_lo:mid_hi])
+                _decode_token_range(tokenizer, bridge_text, bridge_tokens, mid_lo, mid_hi)
                 if mid_hi > mid_lo and middle_end > middle_start
                 else ""
             )
@@ -2233,7 +2298,14 @@ def chunking_by_paragraph_semantic(
             whole at parse time), so the ``table_chunk_role`` LevelMerge
             consumes is recomputed on the fly inside TableRowSplit.
     """
-    target_max = max(int(chunk_token_size), 1)
+    # Never floor a non-positive size to 1: that turns a misconfiguration
+    # into one chunk per token, multiplying the extraction LLM calls. R
+    # refuses this exact case the same way.
+    if int(chunk_token_size) < 1:
+        raise ValueError(
+            f"chunk_token_size must be >= 1, got {chunk_token_size!r}"
+        )
+    target_max = int(chunk_token_size)
     target_ideal = max(int(target_max * _IDEAL_RATIO), 1)
     table_max = max(int(target_max * _TABLE_MAX_RATIO), 1)
     table_ideal = max(int(target_max * _TABLE_IDEAL_RATIO), 1)

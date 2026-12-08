@@ -172,7 +172,14 @@ def chunking_by_token_size(
             cursor += len(segment) + len(split_by_character)
             segment_tokens = len(tokenizer.encode(segment))
             if segment_tokens <= chunk_token_size:
-                pieces.append((segment_tokens, segment, segment_start))
+                # A delimiter at the start, at the end, or doubled leaves an
+                # empty segment. Emitting it would create a chunk whose
+                # content is "", embedded as an empty string and run through
+                # extraction as an empty prompt -- and every empty chunk
+                # collapses onto one content hash. Every other chunker skips
+                # empty bodies; so does this one.
+                if segment.strip():
+                    pieces.append((segment_tokens, segment, segment_start))
                 continue
             if split_by_character_only:
                 logger.warning(
@@ -194,7 +201,7 @@ def chunking_by_token_size(
             tokenizer, content, chunk_token_size, chunk_overlap_token_size
         ):
             pieces.append((count, content[start:end], start))
-    return [
+    chunks = [
         _make_chunk(
             tokenizer=tokenizer,
             content=text,
@@ -209,6 +216,12 @@ def chunking_by_token_size(
         )
         for index, (count, text, start) in enumerate(pieces)
     ]
+    # Drop anything that is empty after stripping, and number what remains
+    # from zero so the order stays contiguous.
+    kept = [chunk for chunk in chunks if chunk["content"]]
+    for index, chunk in enumerate(kept):
+        chunk["chunk_order_index"] = index
+    return kept
 
 
 def chunking_by_fixed_token(
