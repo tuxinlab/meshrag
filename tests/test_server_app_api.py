@@ -1460,3 +1460,41 @@ def test_kb_delete_while_busy_returns_409_with_retry_after(server_client, monkey
     assert resp.status_code == 409, resp.text
     assert resp.headers.get("retry-after")
     assert resp.json()["status"] == "busy"
+
+
+@pytest.mark.offline
+def test_query_response_keeps_the_knowledge_base_of_each_reference(server_client):
+    """A citation must say which knowledge base the file came from.
+
+    ``ReferenceItem`` had no ``kb_id`` field, so pydantic dropped the value
+    ``/query/data`` carries. With two bases that hold a file of the same name
+    (or just to tell sources apart) the client could not attribute a citation.
+    """
+    from lightrag.api.routers.query_routes import ReferenceItem
+
+    item = ReferenceItem(
+        reference_id="1", file_path="运维手册.txt", kb_id="finance", content=None
+    )
+    assert item.kb_id == "finance"
+    # Default stays optional: external sources and older callers omit it.
+    assert ReferenceItem(reference_id="2", file_path="x.txt").kb_id is None
+
+    # And it survives serialization into a response body.
+    rag = _mock_rag()
+    rag.aquery_llm = AsyncMock(
+        return_value={
+            "llm_response": {"content": "答案", "is_streaming": False},
+            "data": {
+                "references": [
+                    {"reference_id": "1", "file_path": "运维手册.txt", "kb_id": "finance"}
+                ]
+            },
+            "metadata": {},
+        }
+    )
+    resp = server_client.post(
+        "/query", json={"query": "运维手册是哪一份？", "mode": "mix", "stream": False}
+    )
+    assert resp.status_code == 200, resp.text
+    refs = resp.json()["references"]
+    assert refs and refs[0]["kb_id"] == "finance", refs

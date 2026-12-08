@@ -307,6 +307,14 @@ class ReferenceItem(BaseModel):
 
     reference_id: str = Field(description="Unique reference identifier")
     file_path: str = Field(description="Path to the source file")
+    # Which knowledge base the file came from. A multi-KB query can return the
+    # same file path from two bases, and without this the client cannot tell
+    # the two citations apart (``/query/data`` has always carried it).
+    kb_id: Optional[str] = Field(
+        default=None,
+        description="Knowledge base the referenced file belongs to "
+        "(present for multi-KB queries; external sources carry their URL)",
+    )
     content: Optional[List[str]] = Field(
         default=None,
         description="List of chunk contents from this file (only present when include_chunk_content=True)",
