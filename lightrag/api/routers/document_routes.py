@@ -24,6 +24,7 @@ from fastapi import (
 from pydantic import BaseModel, Field, field_validator
 
 from lightrag import LightRAG
+from lightrag.exceptions import GraphWriteBusyError
 from lightrag.base import DeletionResult, DocProcessingStatus, DocStatus
 from lightrag.utils import (
     generate_track_id,
@@ -4281,6 +4282,13 @@ def create_document_routes(
             # Set doc_id to empty string since this is an entity operation, not document
             result.doc_id = ""
             return result
+        except GraphWriteBusyError as busy:
+            logger.warning(str(busy))
+            raise HTTPException(
+                status_code=503,
+                detail=f"delete_entity did not run: {busy}",
+                headers={"Retry-After": "30"},
+            )
         except HTTPException:
             raise
         except Exception as e:
@@ -4320,6 +4328,13 @@ def create_document_routes(
             # Set doc_id to empty string since this is a relation operation, not document
             result.doc_id = ""
             return result
+        except GraphWriteBusyError as busy:
+            logger.warning(str(busy))
+            raise HTTPException(
+                status_code=503,
+                detail=f"delete_relation did not run: {busy}",
+                headers={"Retry-After": "30"},
+            )
         except HTTPException:
             raise
         except Exception as e:

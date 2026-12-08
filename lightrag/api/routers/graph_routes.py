@@ -9,7 +9,25 @@ from pydantic import BaseModel, Field
 
 from lightrag.utils import logger
 from lightrag.base import DocStatus
+from lightrag.exceptions import GraphWriteBusyError
 from ..utils_api import get_combined_auth_dependency
+
+
+def _busy_response(operation: str, error: Exception) -> HTTPException:
+    """Render a graph write that gave up waiting for ingestion as 503.
+
+    The mutation did not run and nothing was changed, so this is a transient
+    condition the client should retry — not the 500 the generic handler would
+    otherwise produce. ``Retry-After`` tells it how long to wait.
+    """
+    from lightrag.utils import get_env_value
+
+    retry_after = max(1, int(get_env_value("GRAPH_ADMIN_WAIT_SECONDS", 30, float)))
+    return HTTPException(
+        status_code=503,
+        detail=f"{operation} did not run: {error}",
+        headers={"Retry-After": str(retry_after)},
+    )
 
 
 class EntityUpdateRequest(BaseModel):
@@ -475,6 +493,9 @@ def create_graph_routes(rag_manager, api_key: Optional[str] = None):
                 "data": entity_data,
                 "operation_summary": operation_summary,
             }
+        except GraphWriteBusyError as busy:
+            logger.warning(str(busy))
+            raise _busy_response("updating entity", busy)
         except ValueError as ve:
             logger.error(
                 f"Validation error updating entity '{request.entity_name}': {str(ve)}"
@@ -509,6 +530,9 @@ def create_graph_routes(rag_manager, api_key: Optional[str] = None):
                 "message": "Relation updated successfully",
                 "data": result,
             }
+        except GraphWriteBusyError as busy:
+            logger.warning(str(busy))
+            raise _busy_response("updating relation", busy)
         except ValueError as ve:
             logger.error(
                 f"Validation error updating relation between '{request.source_id}' and '{request.target_id}' in KB {request.kb_id}: {str(ve)}"
@@ -585,6 +609,9 @@ def create_graph_routes(rag_manager, api_key: Optional[str] = None):
                 "message": f"Entity '{request.entity_name}' created successfully",
                 "data": result,
             }
+        except GraphWriteBusyError as busy:
+            logger.warning(str(busy))
+            raise _busy_response("creating entity", busy)
         except ValueError as ve:
             logger.error(
                 f"Validation error creating entity '{request.entity_name}': {str(ve)}"
@@ -673,6 +700,9 @@ def create_graph_routes(rag_manager, api_key: Optional[str] = None):
                 "message": f"Relation created successfully between '{request.source_entity}' and '{request.target_entity}'",
                 "data": result,
             }
+        except GraphWriteBusyError as busy:
+            logger.warning(str(busy))
+            raise _busy_response("creating relation", busy)
         except ValueError as ve:
             logger.error(
                 f"Validation error creating relation between '{request.source_entity}' and '{request.target_entity}': {str(ve)}"
@@ -755,6 +785,9 @@ def create_graph_routes(rag_manager, api_key: Optional[str] = None):
                 "message": f"Successfully merged {len(request.entities_to_change)} entities into '{request.entity_to_change_into}'",
                 "data": result,
             }
+        except GraphWriteBusyError as busy:
+            logger.warning(str(busy))
+            raise _busy_response("merging entities", busy)
         except ValueError as ve:
             logger.error(
                 f"Validation error merging entities {request.entities_to_change} into '{request.entity_to_change_into}': {str(ve)}"

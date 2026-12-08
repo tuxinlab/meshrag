@@ -15,6 +15,7 @@ Run: python tests/support/stub_openai.py [port]
 import base64
 import hashlib
 import json
+import os
 import re
 import struct
 import sys
@@ -126,6 +127,11 @@ def entity_records(prompt: str) -> str:
         )
     statements.append(COMPLETE)
     return "\n".join(statements)
+
+
+# An optional per-chat-request delay, in seconds, so an end-to-end test can
+# widen the window in which the ingestion pipeline reports itself busy.
+_STUB_DELAY = float(os.environ.get("STUB_CHAT_DELAY_SECONDS") or 0)
 
 
 def completion_for(prompt: str) -> str:
@@ -253,6 +259,10 @@ class Handler(BaseHTTPRequestHandler):
             if image_parts:
                 observed_image_parts.append(image_parts)
 
+            if _STUB_DELAY > 0:
+                import time as _time
+
+                _time.sleep(_STUB_DELAY)
             content = completion_for(prompt)
 
             # Streaming: emit OpenAI-style SSE chunks. Without this the server's

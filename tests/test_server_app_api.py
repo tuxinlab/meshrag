@@ -1328,3 +1328,32 @@ def test_manager_known_kb_semantics(server_client):
     assert MOCK_MANAGER.has_knowledge_base("default") is True
     assert MOCK_MANAGER.has_knowledge_base("ghost_kb") is False
     assert asyncio.run(MOCK_MANAGER.get_rag_or_none("ghost_kb")) is None
+
+
+@pytest.mark.offline
+def test_graph_write_busy_returns_503_with_retry_after(server_client):
+    """An admin write that gave up waiting for ingestion must be retryable.
+
+    The mutation never ran, so a 500 would tell the client its request was
+    wrong when the correct action is to try again once the pipeline is idle.
+    """
+    from lightrag.exceptions import GraphWriteBusyError
+
+    rag = _mock_rag()
+    rag.acreate_entity = AsyncMock(
+        side_effect=GraphWriteBusyError("graph is busy with ingestion")
+    )
+
+    resp = server_client.post(
+        "/graph/entity/create",
+        json={
+            "kb_id": "default",
+            "entity_name": "Busy",
+            "entity_data": {"description": "d", "entity_type": "T"},
+        },
+    )
+    assert resp.status_code == 503, resp.text
+    assert resp.headers.get("retry-after")
+    detail = resp.json()["detail"]
+    assert "did not run" in detail
+    assert "busy" in detail.lower()
