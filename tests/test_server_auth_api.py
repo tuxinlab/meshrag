@@ -271,3 +271,47 @@ class TestJwtAccountMode:
             assert body["access_token"]
         finally:
             teardown()
+
+
+@pytest.mark.offline
+class TestGuestTokenCannotBypassApiKey:
+    """With an API key configured, a guest token must prove nothing.
+
+    ``/auth-status`` is unauthenticated (it has to be: the UI asks it before
+    logging in) and mints a guest token whenever accounts are unconfigured.
+    The dependency accepted any guest token while ``auth_configured`` was
+    false — before it ever looked at the API key — so one unauthenticated GET
+    handed out access to every protected route in the API-key-only mode.
+    """
+
+    def test_auth_status_token_is_not_accepted_as_credentials(self, api_key_client):
+        # The minting endpoint itself stays reachable (the UI needs it).
+        status = api_key_client.get("/auth-status")
+        assert status.status_code == 200
+        token = status.json().get("access_token")
+        assert token, status.text
+
+        resp = api_key_client.get(
+            "/documents/status_counts?kb_id=default",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 401, resp.text
+
+    def test_login_token_is_not_accepted_either(self, api_key_client):
+        login = api_key_client.post("/login", data={"username": "a", "password": "b"})
+        assert login.status_code == 200, login.text
+        token = login.json().get("access_token")
+        assert token
+
+        resp = api_key_client.get(
+            "/documents/status_counts?kb_id=default",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 401, resp.text
+
+    def test_api_key_still_works_alongside_a_guest_token(self, api_key_client):
+        resp = api_key_client.get(
+            "/documents/status_counts?kb_id=default",
+            headers={"X-API-Key": "unit-test-key-42"},
+        )
+        assert resp.status_code == 200, resp.text

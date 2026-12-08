@@ -206,8 +206,14 @@ def get_combined_auth_dependency(api_key: Optional[str] = None):
                             logger.warning(f"Token auto-renew failed: {e}")
                 # ========== End of Token Auto-Renewal Logic ==========
 
-                # Accept guest token if no auth is configured
-                if not auth_configured and token_info.get("role") == "guest":
+                # A guest token proves nothing: /auth-status and /login hand
+                # one out to anyone who asks. It is therefore only accepted
+                # when NO protection at all is configured -- accepting it
+                # while an API key is set let an unauthenticated caller mint
+                # a token and reach every protected route, making the key
+                # worthless. With no API key either, the request falls
+                # through to the "no protection needed" return below.
+                if not auth_configured and not api_key_configured:
                     return
                 # Accept non-guest token if auth is configured
                 if auth_configured and token_info.get("role") != "guest":
