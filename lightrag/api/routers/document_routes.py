@@ -3250,7 +3250,13 @@ def create_document_routes(
                 if existing_doc_data:
                     if overwrite:
                         # 覆盖模式：删除已有文档，继续插入流程
-                        existing_doc_id = existing_doc_data.get("id")
+                        # get_doc_by_file_path 的返回值是否带 id 取决于后端（JSON/Redis
+                        # 不带，PG/Mongo 带），必须单独取 id 才能跨后端一致。
+                        existing_doc_id = (
+                            await rag.doc_status.get_doc_id_by_file_path(
+                                request.file_source
+                            )
+                        )
                         if existing_doc_id:
                             logger.info(
                                 f"Overwrite mode: deleting existing document {existing_doc_id} "
@@ -3376,7 +3382,12 @@ def create_document_routes(
                         if existing_doc_data:
                             if overwrite:
                                 # 覆盖模式：删除已有文档
-                                existing_doc_id = existing_doc_data.get("id")
+                                # 返回值是否带 id 取决于后端，单独取 id。
+                                existing_doc_id = (
+                                    await rag.doc_status.get_doc_id_by_file_path(
+                                        file_source
+                                    )
+                                )
                                 if existing_doc_id:
                                     logger.info(
                                         f"Overwrite mode: deleting existing document {existing_doc_id} "
@@ -4043,18 +4054,17 @@ def create_document_routes(
         try:
             rag = await rag_manager.get_rag(kb_id)
 
-            # 根据file_source查找文档
-            existing_doc_data = await rag.doc_status.get_doc_by_file_path(
-                request.file_source
-            )
-            if not existing_doc_data:
+            # 根据file_source查找文档。
+            # get_doc_by_file_path 的返回值是否带 id 取决于后端（JSON/Redis 不带，
+            # PG/Mongo 带），所以统一用它配套的 id 查询接口，跨后端行为一致。
+            doc_id = await rag.doc_status.get_doc_id_by_file_path(request.file_source)
+            if not doc_id:
                 return UpdateResponse(
                     status="not_found",
                     message=f"File source '{request.file_source}' not found in document storage.",
                 )
 
             # 检查内容是否变化
-            doc_id = existing_doc_data["id"]
             content_data = await rag.full_docs.get_by_id(doc_id)
 
             if content_data and content_data["content"] == request.text:
@@ -4125,11 +4135,11 @@ def create_document_routes(
 
             for item in request.items:
                 try:
-                    existing_doc_data = await rag.doc_status.get_doc_by_file_path(
+                    # 返回值是否带 id 取决于后端，统一用 id 查询接口。
+                    doc_id = await rag.doc_status.get_doc_id_by_file_path(
                         item.file_source
                     )
-
-                    if not existing_doc_data:
+                    if not doc_id:
                         details.append(
                             UpdateDetail(
                                 file_source=item.file_source,
@@ -4140,7 +4150,6 @@ def create_document_routes(
                         not_found_count += 1
                         continue
 
-                    doc_id = existing_doc_data["id"]
                     content_data = await rag.full_docs.get_by_id(doc_id)
 
                     if content_data and content_data["content"] == item.text:

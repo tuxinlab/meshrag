@@ -175,6 +175,9 @@ def mock_doc_store():
     )
     store.get_by_id = AsyncMock(return_value=None)
     store.get_doc_by_file_path = AsyncMock(return_value=None)
+    # The by_file_path record carries no ``id`` on the JSON/Redis backends, so the
+    # update handler asks for the id separately. A test that needs a hit stubs both.
+    store.get_doc_id_by_file_path = AsyncMock(return_value=None)
     rag.doc_status = store
     rag.ainsert = AsyncMock(return_value={"status": "success"})
     rag.aget_docs_by_track_id = AsyncMock(return_value={"doc-1": _make_doc()})
@@ -1175,8 +1178,9 @@ def test_document_update_success(server_client, mock_doc_store):
         __getattr__ = dict.__getitem__
 
     mock_doc_store.get_doc_by_file_path = AsyncMock(
-        return_value=_AttrDict(id="doc-9", status=DocStatus.PROCESSED)
+        return_value=_AttrDict(status=DocStatus.PROCESSED)
     )
+    mock_doc_store.get_doc_id_by_file_path = AsyncMock(return_value="doc-9")
     rag.full_docs = MagicMock()
     rag.full_docs.get_by_id = AsyncMock(return_value={"content": "old content"})
     from lightrag.base import DeletionResult
@@ -1213,8 +1217,9 @@ def test_document_update_not_found(server_client, mock_doc_store):
 def test_document_update_unchanged(server_client, mock_doc_store):
     rag = _mock_rag()
     mock_doc_store.get_doc_by_file_path = AsyncMock(
-        return_value={"id": "doc-9", "status": "processed"}
+        return_value={"status": "processed"}
     )
+    mock_doc_store.get_doc_id_by_file_path = AsyncMock(return_value="doc-9")
     rag.full_docs = MagicMock()
     rag.full_docs.get_by_id = AsyncMock(return_value={"content": "same text"})
 
