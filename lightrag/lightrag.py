@@ -2797,8 +2797,28 @@ class LightRAG(_RoleLLMMixin):
                                 # Record processing end time
                                 processing_end_time = int(time.time())
 
-                                await self.doc_status.upsert(
-                                    {
+                                # Check for cancellation before persisting data
+                                # 删除暂停优先，并保留 request_pending 以便删除后恢复解析
+                                async with pipeline_status_lock:
+                                    if pipeline_status.get("deletion_pending", False):
+                                        pipeline_status["request_pending"] = True
+                                        raise PipelineCancelledException(
+                                            "High priority deletion pending"
+                                        )
+                                    if pipeline_status.get(
+                                        "cancellation_requested", False
+                                    ):
+                                        raise PipelineCancelledException(
+                                            "User cancelled"
+                                        )
+
+                                # Commit the stores, THEN mark the document
+                                # PROCESSED. The status write persists
+                                # immediately, so writing it first made the
+                                # document look finished even when the graph
+                                # commit was declined or failed.
+                                await self._insert_done(
+                                    deferred_doc_status={
                                         doc_id: {
                                             "status": DocStatus.PROCESSED,
                                             "chunks_count": len(chunks),
@@ -2818,24 +2838,6 @@ class LightRAG(_RoleLLMMixin):
                                         }
                                     }
                                 )
-
-                                # Check for cancellation before persisting data
-                                # 删除暂停优先，并保留 request_pending 以便删除后恢复解析
-                                async with pipeline_status_lock:
-                                    if pipeline_status.get("deletion_pending", False):
-                                        pipeline_status["request_pending"] = True
-                                        raise PipelineCancelledException(
-                                            "High priority deletion pending"
-                                        )
-                                    if pipeline_status.get(
-                                        "cancellation_requested", False
-                                    ):
-                                        raise PipelineCancelledException(
-                                            "User cancelled"
-                                        )
-
-                                # Call _insert_done after processing each file
-                                await self._insert_done()
 
                                 async with pipeline_status_lock:
                                     log_message = f"Completed processing file {current_file_number}/{total_files}: {file_path}"
@@ -3031,8 +3033,26 @@ class LightRAG(_RoleLLMMixin):
             raise e
 
     async def _insert_done(
-        self, pipeline_status=None, pipeline_status_lock=None
+        self,
+        pipeline_status=None,
+        pipeline_status_lock=None,
+        *,
+        deferred_doc_status: dict[str, dict] | None = None,
     ) -> None:
+        """Commit every storage, then (optionally) the document status row.
+
+        Raises when any storage did not make its commit durable. The callers
+        rely on that: the pipeline sends the document down its FAILED path, so
+        a later reprocess re-extracts and re-writes it — the only route by
+        which the unpublished work comes back.
+
+        ``deferred_doc_status`` exists because ``JsonDocStatusStorage.upsert``
+        writes to disk immediately (its own ``index_done_callback`` runs inside
+        the call). Writing PROCESSED before this flush therefore made the
+        status durable while the graph might still fail to commit, which is the
+        state this whole check exists to prevent. The pipeline passes the row
+        here and it is written only after every store landed.
+        """
         # Raises when any storage did not make its commit durable. The
         # callers rely on that: the pipeline sends the document down its
         # FAILED path, so a later reprocess re-extracts and re-writes it —
@@ -3053,6 +3073,10 @@ class LightRAG(_RoleLLMMixin):
                 self.chunk_entity_relation_graph,
             ]
         )
+
+        if deferred_doc_status:
+            # Every store is durable now, so the status may follow it.
+            await self.doc_status.upsert(deferred_doc_status)
 
         log_message = "In memory DB persist to disk"
         logger.info(log_message)

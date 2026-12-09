@@ -1301,11 +1301,22 @@ def _expand_block_with_table_splits(
             # corrupted characters would be embedded, stored and extracted
             # from (a CJK character is three cl100k tokens, so this is the
             # common case for Chinese text, not an edge case).
-            prefix_text = _decode_token_prefix(
-                tokenizer, bridge_text, bridge_tokens, prefix_len
+            # One span map for all three slices: computing it per call made
+            # this O(tokens) work three times over for a long bridge.
+            spans = _character_safe_spans(tokenizer, bridge_tokens)
+            prefix_text = (
+                bridge_text[spans[0][0] : spans[prefix_len - 1][1]]
+                if prefix_len and len(spans) == bridge_len
+                else _decode_token_prefix(
+                    tokenizer, bridge_text, bridge_tokens, prefix_len
+                )
             )
-            suffix_text = _decode_token_suffix(
-                tokenizer, bridge_text, bridge_tokens, suffix_len
+            suffix_text = (
+                bridge_text[spans[bridge_len - suffix_len][0] : spans[-1][1]]
+                if suffix_len and len(spans) == bridge_len
+                else _decode_token_suffix(
+                    tokenizer, bridge_text, bridge_tokens, suffix_len
+                )
             )
             # The standalone middle block keeps R-style overlap with the text
             # that went left (into the previous table block) and right (into the
@@ -1317,7 +1328,13 @@ def _expand_block_with_table_splits(
             mid_lo = max(0, middle_start - context_overlap)
             mid_hi = min(bridge_len, middle_end + context_overlap)
             middle_text = (
-                _decode_token_range(tokenizer, bridge_text, bridge_tokens, mid_lo, mid_hi)
+                (
+                    bridge_text[spans[mid_lo][0] : spans[mid_hi - 1][1]]
+                    if len(spans) == bridge_len
+                    else _decode_token_range(
+                        tokenizer, bridge_text, bridge_tokens, mid_lo, mid_hi
+                    )
+                )
                 if mid_hi > mid_lo and middle_end > middle_start
                 else ""
             )

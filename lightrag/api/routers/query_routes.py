@@ -1695,7 +1695,15 @@ def create_query_routes(
 
         param = QueryParam(mode="mix", top_k=req.top_k, chunk_top_k=req.top_k)
         try:
-            rag = await rag_manager.get_rag(req.kb_id or rag_manager.default_kb)
+            # A read endpoint must not bring a knowledge base into existence:
+            # a typo in kb_id would otherwise create an empty one and the
+            # caller would see "no results" instead of "no such base".
+            kb_id = req.kb_id or rag_manager.default_kb
+            rag = await rag_manager.get_rag_or_none(kb_id)
+            if rag is None:
+                raise HTTPException(
+                    status_code=404, detail=f"Knowledge base '{kb_id}' not found"
+                )
             result = await rag.aquery_data(req.query, param=param)
 
             if isinstance(result, dict) and result.get("status") == "success":
@@ -1709,6 +1717,11 @@ def create_query_routes(
                 if c.get("content")
             ]
             return {"status": "success", "results": results}
+        except HTTPException:
+            # A refusal (unknown knowledge base) must reach the caller as one.
+            # Swallowing it here reported "success, no results", which tells an
+            # operator the base was searched and found empty.
+            raise
         except Exception as e:
             logger.error(f"ext/retrieval 错误: {e}", exc_info=True)
             return {"status": "success", "results": []}
@@ -1734,7 +1747,12 @@ def create_query_routes(
 
         param = QueryParam(mode="mix", stream=False)
         try:
-            rag = await rag_manager.get_rag(req.kb_id or rag_manager.default_kb)
+            kb_id = req.kb_id or rag_manager.default_kb
+            rag = await rag_manager.get_rag_or_none(kb_id)
+            if rag is None:
+                raise HTTPException(
+                    status_code=404, detail=f"Knowledge base '{kb_id}' not found"
+                )
             result = await rag.aquery_llm(req.query, param=param)
 
             if isinstance(result, dict):
@@ -1750,6 +1768,8 @@ def create_query_routes(
                 if r.get("file_path")
             ]
             return {"status": "success", "answer": answer, "references": references}
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error(f"ext/rag 错误: {e}", exc_info=True)
             return {"status": "success", "answer": "", "references": []}

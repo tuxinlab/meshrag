@@ -473,3 +473,53 @@ async def test_startup_reaps_orphan_tmp_siblings(tmp_path):
         assert os.path.exists(fresh)
     finally:
         await storage.finalize()
+
+
+@pytest.mark.asyncio
+async def test_processed_is_written_only_after_the_stores_are_durable(tmp_path, monkeypatch):
+    """The status row must be the LAST thing committed, not the first.
+
+    ``JsonDocStatusStorage.upsert`` flushes to disk inside the call, so the
+    old order (status, then ``_insert_done``) made PROCESSED durable while the
+    graph could still fail to commit. This records the real call order rather
+    than the end state, which is what the previous test could not see.
+    """
+    from lightrag.kg.shared_storage import initialize_pipeline_status
+
+    rag = _rag(tmp_path, "commit-order", chunking=True)
+    await rag.initialize_storages()
+    try:
+        await initialize_pipeline_status(workspace=rag.workspace)
+        rag._process_extract_entities = MethodType(_no_entities, rag)
+        await rag.apipeline_enqueue_documents(
+            input="some text for the ordering check", file_paths="order.txt"
+        )
+
+        calls: list[str] = []
+        real_graph_commit = rag.chunk_entity_relation_graph.index_done_callback
+        real_status_upsert = rag.doc_status.upsert
+
+        async def graph_commit():
+            calls.append("graph_commit")
+            return await real_graph_commit()
+
+        async def status_upsert(data):
+            for row in data.values():
+                state = row.get("status")
+                label = getattr(state, "value", state)
+                if label == DocStatus.PROCESSED.value:
+                    calls.append("processed_written")
+            return await real_status_upsert(data)
+
+        monkeypatch.setattr(rag.chunk_entity_relation_graph, "index_done_callback", graph_commit)
+        monkeypatch.setattr(rag.doc_status, "upsert", status_upsert)
+
+        await rag.apipeline_process_enqueue_documents()
+
+        assert "processed_written" in calls, calls
+        assert "graph_commit" in calls, calls
+        assert calls.index("graph_commit") < calls.index("processed_written"), (
+            f"PROCESSED was written before the graph commit landed: {calls}"
+        )
+    finally:
+        await rag.finalize_storages()

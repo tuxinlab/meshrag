@@ -906,6 +906,9 @@ class TestExternalKBMockEndpointsReadTheConfiguredKnowledgeBase:
             }
         )
         manager = MagicMock()
+        # The endpoint reads through get_rag_or_none: a read must not create a
+        # knowledge base just because a client named one.
+        manager.get_rag_or_none = AsyncMock(return_value=rag)
         manager.get_rag = AsyncMock(return_value=rag)
         manager.default_kb = default_kb
         return manager, rag
@@ -919,7 +922,7 @@ class TestExternalKBMockEndpointsReadTheConfiguredKnowledgeBase:
             headers={"Authorization": f"Bearer {_EXT_KB_TEST_API_KEY}"},
         )
         assert resp.status_code == 200
-        manager.get_rag.assert_awaited_once_with("the-default")
+        manager.get_rag_or_none.assert_awaited_once_with("the-default")
 
     def test_retrieval_honours_an_explicit_knowledge_base(self, test_app):
         manager, _ = self._mgr()
@@ -930,7 +933,7 @@ class TestExternalKBMockEndpointsReadTheConfiguredKnowledgeBase:
             headers={"Authorization": f"Bearer {_EXT_KB_TEST_API_KEY}"},
         )
         assert resp.status_code == 200
-        manager.get_rag.assert_awaited_once_with("finance")
+        manager.get_rag_or_none.assert_awaited_once_with("finance")
 
     def test_rag_endpoint_reads_the_default_knowledge_base(self, test_app):
         manager, _ = self._mgr()
@@ -941,4 +944,53 @@ class TestExternalKBMockEndpointsReadTheConfiguredKnowledgeBase:
             headers={"Authorization": f"Bearer {_EXT_KB_TEST_API_KEY}"},
         )
         assert resp.status_code == 200
-        manager.get_rag.assert_awaited_once_with("the-default")
+        manager.get_rag_or_none.assert_awaited_once_with("the-default")
+
+
+@pytest.mark.offline
+class TestExternalKBEndpointsAreReadOnly:
+    """A read endpoint must not create a knowledge base it was asked for.
+
+    ``get_rag`` lazily creates the instance, so a caller that mistyped the id
+    used to get an empty knowledge base and "no results" instead of "no such
+    base" -- and left a new one behind on disk.
+    """
+
+    def test_unknown_kb_is_a_404(self, test_app):
+        from unittest.mock import AsyncMock, MagicMock
+
+        manager = MagicMock()
+        manager.get_rag_or_none = AsyncMock(return_value=None)
+        manager.get_rag = AsyncMock(
+            side_effect=AssertionError("get_rag must not be called by a read")
+        )
+        manager.default_kb = "default"
+
+        client = _make_client(manager)
+        resp = client.post(
+            "/ext/retrieval",
+            json={"query": "q", "kb_id": "typo-kb"},
+            headers={"Authorization": f"Bearer {_EXT_KB_TEST_API_KEY}"},
+        )
+        assert resp.status_code == 404, resp.text
+        assert "typo-kb" in resp.text
+        manager.get_rag.assert_not_awaited()
+
+    def test_rag_endpoint_is_read_only_too(self, test_app):
+        from unittest.mock import AsyncMock, MagicMock
+
+        manager = MagicMock()
+        manager.get_rag_or_none = AsyncMock(return_value=None)
+        manager.get_rag = AsyncMock(
+            side_effect=AssertionError("get_rag must not be called by a read")
+        )
+        manager.default_kb = "default"
+
+        client = _make_client(manager)
+        resp = client.post(
+            "/ext/rag",
+            json={"query": "q", "kb_id": "typo-kb"},
+            headers={"Authorization": f"Bearer {_EXT_KB_TEST_API_KEY}"},
+        )
+        assert resp.status_code == 404, resp.text
+        manager.get_rag.assert_not_awaited()
