@@ -171,3 +171,4 @@ describe('queryTextStream', () => {
     expect(sentBody).not.toContain('llm_binding_api_key')
   })
 })
+

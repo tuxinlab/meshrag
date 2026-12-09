@@ -3731,13 +3731,18 @@ class LightRAG(_RoleLLMMixin):
             return raw_data
 
         except Exception as e:
-            logger.error(f"Query failed: {e}")
+            # Some transport-level exceptions carry no message at all (a bare
+            # ``aiohttp.ServerDisconnectedError()``, for instance). Reporting
+            # "Query failed: " leaves the operator with nothing to act on, so
+            # fall back to the exception type in that case.
+            detail = str(e).strip() or type(e).__name__
+            logger.error(f"Query failed: {detail}", exc_info=True)
             # Return error response
             return {
                 "status": "failure",
-                "message": f"Query failed: {str(e)}",
+                "message": f"Query failed: {detail}",
                 "data": {},
-                "metadata": {},
+                "metadata": {"failure_reason": "exception", "error_type": type(e).__name__},
                 "llm_response": {
                     "content": None,
                     "response_iterator": None,

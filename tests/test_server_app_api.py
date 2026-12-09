@@ -253,6 +253,19 @@ def test_kb_delete_partial_success_returns_207(server_client, monkeypatch):
 
 
 @pytest.mark.offline
+def test_kb_delete_unknown_returns_404(server_client, monkeypatch):
+    # A typo must surface as "not found", not as a successful deletion.
+    monkeypatch.setattr(
+        MOCK_MANAGER,
+        "delete_knowledge_base",
+        AsyncMock(return_value={"status": "not_found", "message": "does not exist"}),
+    )
+    resp = server_client.delete("/knowledge_bases/kb_missing")
+    assert resp.status_code == 404
+    assert resp.json()["status"] == "not_found"
+
+
+@pytest.mark.offline
 def test_kb_delete_default_kb_rejected(server_client):
     # Real RAGManager refuses to delete the default KB.
     resp = server_client.delete("/knowledge_bases/default")

@@ -385,6 +385,26 @@ class TestRAGManagerLRU:
         assert "orphan_kb" not in manager._known_kbs
 
     @pytest.mark.asyncio
+    async def test_delete_unknown_kb_reports_not_found(self):
+        """A typo must not be reported as a successful deletion.
+
+        The temporary-instance path happily drops the storages of a directory
+        that never existed and answers "deleted successfully", so a caller who
+        mistyped a kb id believes the base is gone when it never existed.
+        """
+        from lightrag.api.rag_manager import RAGManager
+
+        factory = MagicMock()
+        manager = RAGManager(rag_factory=factory)
+
+        result = await manager.delete_knowledge_base("never_existed", drop_storage=True)
+
+        assert result["status"] == "not_found"
+        assert "never_existed" in result["message"]
+        # No throwaway instance was built for a base that does not exist.
+        factory.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_delete_kb_not_in_memory_with_drop_creates_temp_instance(self):
         """KB 不在内存 + drop_storage=True 必须创建临时实例并清理存储。
 
@@ -1511,6 +1531,9 @@ class TestMultiKbQueryPaths:
         )
         assert result["status"] == "success"
         assert "ghost_kb" not in manager.list_knowledge_bases()
+        # The caller must be able to see that a base it asked for was skipped,
+        # otherwise the answer reads as if ghost_kb had been consulted.
+        assert result["metadata"]["unknown_kb_ids"] == ["ghost_kb"]
 
     @pytest.mark.asyncio
     async def test_multi_kb_query_single_local_kb(
@@ -1537,6 +1560,53 @@ class TestMultiKbQueryPaths:
 
         assert result["status"] == "success"
         mock_rag.aquery_llm.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_multi_kb_query_failure_reports_the_reason(
+        self, mock_query_param, mock_rag_factory
+    ):
+        """A failed query must not be re-raised as a bare "Query failed"."""
+        from lightrag.api.rag_manager import RAGManager
+
+        manager = RAGManager(rag_factory=lambda kb_id: mock_rag_factory())
+
+        mock_rag = MagicMock()
+        mock_rag.aquery_llm = AsyncMock(
+            return_value={
+                "status": "failure",
+                "message": "Query failed: connection reset by peer",
+                "llm_response": {"content": None, "is_streaming": False},
+            }
+        )
+        manager._instances["kb1"] = mock_rag
+
+        with pytest.raises(Exception) as excinfo:
+            await manager.multi_kb_query("query", ["kb1"], mock_query_param)
+        assert "connection reset" in str(excinfo.value)
+
+    @pytest.mark.asyncio
+    async def test_multi_kb_query_failure_without_a_message_still_explains_itself(
+        self, mock_query_param, mock_rag_factory
+    ):
+        """An empty message must not become "Query failed: " with nothing after it."""
+        from lightrag.api.rag_manager import RAGManager
+
+        manager = RAGManager(rag_factory=lambda kb_id: mock_rag_factory())
+
+        mock_rag = MagicMock()
+        mock_rag.aquery_llm = AsyncMock(
+            return_value={
+                "status": "failure",
+                "message": "",
+                "llm_response": {"content": None, "is_streaming": False},
+            }
+        )
+        manager._instances["kb1"] = mock_rag
+
+        with pytest.raises(Exception) as excinfo:
+            await manager.multi_kb_query("query", ["kb1"], mock_query_param)
+        text = str(excinfo.value).strip()
+        assert text and text != "Query failed"
 
     @pytest.mark.asyncio
     async def test_multi_kb_query_only_external_rag_single(

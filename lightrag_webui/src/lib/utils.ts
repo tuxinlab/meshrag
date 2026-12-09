@@ -102,3 +102,22 @@ export const queryWeight = (text: string): number => {
   }
   return weight
 }
+
+/**
+ * Whether an /auth-status reply lets the UI sign in with the guest token.
+ *
+ * A guest token only proves anything on a server with no protection at all.
+ * When an API key is configured the same token is refused with 403, so
+ * auto-signing-in would drop the user into an app that fails every request;
+ * the login page must collect the key instead.
+ */
+export interface AuthStatusLike {
+  auth_configured: boolean
+  access_token?: string
+  api_key_required?: boolean
+}
+
+export const canAutoGuestLogin = <T extends AuthStatusLike>(
+  status: T
+): status is T & { access_token: string } =>
+  !status.auth_configured && Boolean(status.access_token) && !status.api_key_required

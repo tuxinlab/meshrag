@@ -158,6 +158,14 @@ class TestApiKeyMode:
             assert resp.status_code == 403, (method, path, resp.status_code)
             assert "API Key" in resp.json()["detail"]
 
+    def test_auth_status_advertises_the_required_api_key(self, api_key_client):
+        # The WebUI decides between "sign in as guest" and "ask for a key"
+        # from this flag. Without it the browser silently signed in and every
+        # request came back 403 with no prompt to fix it.
+        body = api_key_client.get("/auth-status").json()
+        assert body["auth_configured"] is False
+        assert body["api_key_required"] is True
+
     def test_wrong_key_is_rejected(self, api_key_client):
         resp = api_key_client.get(
             "/documents/status_counts?kb_id=default", headers={"X-API-Key": "nope"}
@@ -282,6 +290,10 @@ class TestGuestTokenCannotBypassApiKey:
     The dependency accepted any guest token while ``auth_configured`` was
     false — before it ever looked at the API key — so one unauthenticated GET
     handed out access to every protected route in the API-key-only mode.
+
+    A guest token falls through to API key validation rather than raising 401
+    straight away: the WebUI always attaches the token it was handed, and a
+    blanket 401 would reject the very request that carries a valid key too.
     """
 
     def test_auth_status_token_is_not_accepted_as_credentials(self, api_key_client):
@@ -295,7 +307,9 @@ class TestGuestTokenCannotBypassApiKey:
             "/documents/status_counts?kb_id=default",
             headers={"Authorization": f"Bearer {token}"},
         )
-        assert resp.status_code == 401, resp.text
+        assert resp.status_code == 403, resp.text
+        # The WebUI keys its API key prompt off this exact message.
+        assert resp.json()["detail"] == "API Key required"
 
     def test_login_token_is_not_accepted_either(self, api_key_client):
         login = api_key_client.post("/login", data={"username": "a", "password": "b"})
@@ -307,7 +321,26 @@ class TestGuestTokenCannotBypassApiKey:
             "/documents/status_counts?kb_id=default",
             headers={"Authorization": f"Bearer {token}"},
         )
-        assert resp.status_code == 401, resp.text
+        assert resp.status_code == 403, resp.text
+
+    def test_a_guest_token_does_not_block_a_valid_api_key(self, api_key_client):
+        # Exactly what the browser sends: the guest token from /auth-status
+        # plus the key the user typed into the settings dialog.
+        token = api_key_client.get("/auth-status").json()["access_token"]
+        resp = api_key_client.get(
+            "/documents/status_counts?kb_id=default",
+            headers={"Authorization": f"Bearer {token}", "X-API-Key": "unit-test-key-42"},
+        )
+        assert resp.status_code == 200, resp.text
+
+    def test_a_guest_token_does_not_rescue_a_wrong_api_key(self, api_key_client):
+        token = api_key_client.get("/auth-status").json()["access_token"]
+        resp = api_key_client.get(
+            "/documents/status_counts?kb_id=default",
+            headers={"Authorization": f"Bearer {token}", "X-API-Key": "wrong-key"},
+        )
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["detail"] == "Invalid API Key"
 
     def test_api_key_still_works_alongside_a_guest_token(self, api_key_client):
         resp = api_key_client.get(

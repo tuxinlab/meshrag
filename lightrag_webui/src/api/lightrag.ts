@@ -494,6 +494,12 @@ export type AuthStatusResponse = {
   access_token?: string
   token_type?: string
   auth_mode?: 'enabled' | 'disabled'
+  /**
+   * True when the server also demands an X-API-Key. A guest token alone is
+   * not enough in that mode, so the UI must ask for the key instead of
+   * treating the deployment as open.
+   */
+  api_key_required?: boolean
   message?: string
   core_version?: string
   api_version?: string

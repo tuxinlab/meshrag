@@ -426,6 +426,19 @@ class RAGManager:
                 f"Deleting knowledge base: {kb_id}, drop_storage={drop_storage}"
             )
 
+            # A typo must not be reported as a successful deletion. Without
+            # this check the code below builds a throwaway instance, drops the
+            # storages of a directory that never existed and answers "deleted
+            # successfully", so the caller never learns nothing was there.
+            if not self.has_knowledge_base(kb_id):
+                return {
+                    "kb_id": kb_id,
+                    "status": "not_found",
+                    "message": f"Knowledge base '{kb_id}' does not exist",
+                    "storage_results": None,
+                    "workspace_dir": None,
+                }
+
             # Result object to track deletion process
             result = {
                 "kb_id": kb_id,
@@ -987,7 +1000,14 @@ class RAGManager:
 
         # 如果只有一个数据源且无外部 KB 且无 RAG 型外部 KB，走快速路径
         if len(kb_results) == 1 and not has_external and not rag_kbs:
-            return local_results_raw[0]
+            single = local_results_raw[0]
+            if unknown_kb_ids and isinstance(single, dict):
+                # The single-source fast path returns the KB payload verbatim;
+                # annotate it so a skipped base is not silently invisible.
+                metadata = single.setdefault("metadata", {})
+                if isinstance(metadata, dict):
+                    metadata["unknown_kb_ids"] = unknown_kb_ids
+            return single
 
         merged_data = self._merge_kb_results(kb_results)
 
@@ -1074,6 +1094,8 @@ class RAGManager:
                 "final_chunks_count": len(merged_data.get("chunks", [])),
             },
         }
+        if unknown_kb_ids:
+            metadata["unknown_kb_ids"] = unknown_kb_ids
 
         # 获取 RAG 型外部 KB 答案并追加到 data
         rag_errors: list[str] = []
@@ -1138,7 +1160,9 @@ class RAGManager:
         注意：此返回格式与路由层（query_routes.py）约定一致，修改时需确保兼容。
         """
         # Drop unknown ids instead of lazily recreating deleted workspaces when a
-        # client queries with a stale knowledge-base id.
+        # client queries with a stale knowledge-base id. The dropped ids travel
+        # back in ``metadata`` so a caller can tell a base it asked for was not
+        # consulted instead of reading the answer as if it had been.
         unknown_kb_ids = [kb for kb in kb_ids if not self.has_knowledge_base(kb)]
         if unknown_kb_ids:
             logger.warning(
@@ -1187,7 +1211,16 @@ class RAGManager:
                 if isinstance(result, dict) and result.get("status") == "failure":
                     llm_content = result.get("llm_response", {}).get("content")
                     if not llm_content:
-                        raise Exception(result.get("message", "Query failed"))
+                        # Never raise a bare "Query failed": the reason the
+                        # underlying query failed is what the caller needs.
+                        message = (result.get("message") or "").strip()
+                        raise Exception(message or "Query failed without a reason")
+                if unknown_kb_ids and isinstance(result, dict):
+                    # This fast path returns the single KB's payload verbatim;
+                    # annotate it so a skipped base is not silently invisible.
+                    metadata = result.setdefault("metadata", {})
+                    if isinstance(metadata, dict):
+                        metadata["unknown_kb_ids"] = unknown_kb_ids
                 return result
             # 多内部 KB 继续走下面的通用混合路径
 
@@ -1392,6 +1425,9 @@ class RAGManager:
             else {}
         )
         final_metadata["query_mode"] = param.mode
+        if unknown_kb_ids:
+            # A requested base that was silently skipped must be visible.
+            final_metadata["unknown_kb_ids"] = unknown_kb_ids
         if all_ext_errors:
             # 合并，避免覆盖 multi_kb_get_data 已设置的 external_kb_errors
             existing_errors = final_metadata.get("external_kb_errors", [])

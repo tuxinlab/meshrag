@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { queryWeight } from './utils'
+import { canAutoGuestLogin, queryWeight } from './utils'
 
 /**
  * `queryWeight` mirrors `lightrag/query_validation.py`. If the two drift, the
@@ -68,5 +68,27 @@ describe('queryWeight', () => {
 
   test('handles an empty string', () => {
     expect(queryWeight('')).toBe(0)
+  })
+})
+
+describe('canAutoGuestLogin', () => {
+  test('a truly open server auto-signs in', () => {
+    expect(canAutoGuestLogin({ auth_configured: false, access_token: 't' })).toBe(true)
+  })
+
+  test('an API-key server must not auto-sign in, even with a guest token', () => {
+    // The guest token is issued but refused with 403 on every request, so
+    // signing in silently would leave the UI unable to load anything.
+    expect(
+      canAutoGuestLogin({ auth_configured: false, access_token: 't', api_key_required: true })
+    ).toBe(false)
+  })
+
+  test('a server with accounts never auto-signs in', () => {
+    expect(canAutoGuestLogin({ auth_configured: true })).toBe(false)
+  })
+
+  test('a reply without a token cannot auto-sign in', () => {
+    expect(canAutoGuestLogin({ auth_configured: false })).toBe(false)
   })
 })

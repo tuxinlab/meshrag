@@ -208,22 +208,25 @@ def get_combined_auth_dependency(api_key: Optional[str] = None):
 
                 # A guest token proves nothing: /auth-status and /login hand
                 # one out to anyone who asks. It is therefore only accepted
-                # when NO protection at all is configured -- accepting it
-                # while an API key is set let an unauthenticated caller mint
-                # a token and reach every protected route, making the key
-                # worthless. With no API key either, the request falls
-                # through to the "no protection needed" return below.
+                # when NO protection at all is configured.
                 if not auth_configured and not api_key_configured:
                     return
                 # Accept non-guest token if auth is configured
                 if auth_configured and token_info.get("role") != "guest":
                     return
 
-                # Token validation failed, immediately return 401 error
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Invalid token. Please login again.",
-                )
+                # The WebUI always attaches the guest token it obtained from
+                # /auth-status, so in API-key-only mode a guest token must not
+                # short-circuit to 401: that would reject even a request that
+                # carries a valid X-API-Key, making the key unusable from the
+                # browser. Fall through to API key validation instead. Account
+                # mode has no key to fall back on, so a guest token stays a
+                # refusal there.
+                if not api_key_configured:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Invalid token. Please login again.",
+                    )
             except HTTPException as e:
                 # If already a 401 error, re-raise it
                 if e.status_code == status.HTTP_401_UNAUTHORIZED:

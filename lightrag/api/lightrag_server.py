@@ -1421,6 +1421,15 @@ def create_app(args):
                     },
                     headers={"Retry-After": "30"},
                 )
+            elif result["status"] == "not_found":
+                return JSONResponse(
+                    status_code=404,
+                    content={
+                        "status": "not_found",
+                        "kb_id": kb_id,
+                        "message": result["message"],
+                    },
+                )
             else:
                 return JSONResponse(
                     status_code=500,
@@ -1485,6 +1494,12 @@ def create_app(args):
     async def get_auth_status():
         """Get authentication status and guest token if auth is not configured"""
 
+        # The API key is a second, independent protection mode. Reporting only
+        # `auth_configured` made the WebUI treat an API-key-only deployment as
+        # unprotected: it signed in as a guest, every request came back 403,
+        # and nothing told the user a key was what was missing.
+        api_key_required = bool(api_key)
+
         if not auth_handler.accounts:
             # Authentication not configured, return guest token
             guest_token = auth_handler.create_token(
@@ -1495,6 +1510,7 @@ def create_app(args):
                 "access_token": guest_token,
                 "token_type": "bearer",
                 "auth_mode": "disabled",
+                "api_key_required": api_key_required,
                 "message": "Authentication is disabled. Using guest access.",
                 "core_version": core_version,
                 "api_version": api_version_display,
@@ -1505,6 +1521,7 @@ def create_app(args):
         return {
             "auth_configured": True,
             "auth_mode": "enabled",
+            "api_key_required": api_key_required,
             "core_version": core_version,
             "api_version": api_version_display,
             "webui_title": webui_title,
