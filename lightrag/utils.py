@@ -2405,20 +2405,33 @@ def strip_inline_reasoning(response: Any) -> Any:
     and cached as part of the answer, which is what a user sees as thousands of
     characters of the model talking to itself before the actual answer.
 
-    Applied only when the text carries a paired trace, and only for a string
-    (a streaming iterator passes through untouched: its frames are chunked mid
-    trace and cannot be cleaned after the fact). The ``TruncatedResponse``
-    marker is preserved. Text with no think markup is returned unchanged.
+    Only a string is touched (a streaming iterator passes through: its frames
+    are chunked mid-trace and cannot be cleaned after the fact), and only when
+    it really carries a trace. ``remove_think_tags`` deletes everything before
+    the first close tag, so running it on an ordinary answer that merely
+    mentions the marker would silently truncate the text in front of it. A
+    trace here means an opening marker, or -- the shape a streamed trace leaves
+    when the leading frames were consumed elsewhere -- a close tag at the very
+    start.
+
+    The ``TruncatedResponse`` marker is preserved, and an answer the stripper
+    would empty is left as it was: turning a non-empty reply into nothing is
+    worse than the trace.
     """
     if not isinstance(response, str):
         return response
-    if "</think>" not in response:
+    head = response.lstrip()
+    # An opening marker anywhere, or a close tag at the very start (a streamed
+    # trace whose leading frames were consumed elsewhere). Anything else that
+    # merely mentions the marker in prose is left alone: ``remove_think_tags``
+    # deletes everything up to the first close tag, so it must not run on an
+    # answer that only talks about the marker.
+    close_tag = "<" + "/think>"
+    open_tag = "<" + "think>"
+    if open_tag not in response and not head.startswith(close_tag):
         return response
     cleaned = remove_think_tags(response)
     if not cleaned.strip() and response.strip():
-        # The stripper removed everything. Keep the original rather than turn
-        # a non-empty answer into an empty one; the caller's reasoning-only
-        # check has already had its say by this point.
         return response
     return cleaned
 

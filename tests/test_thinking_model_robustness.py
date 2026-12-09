@@ -736,18 +736,30 @@ class TestInlineReasoningIsStrippedFromAnswers:
     def test_paired_trace_is_removed(self):
         from lightrag.utils import strip_inline_reasoning
 
-        # The stripper drops everything up to the first close tag, the rule
-        # keyword extraction has always used; what matters for an answer is
-        # that the real text after the trace is what remains.
-        assert strip_inline_reasoning("intro  thinkingx</think>Conclusion.") == "Conclusion."
-        assert strip_inline_reasoning("A.</think>Answer.") == "Answer."
-        assert strip_inline_reasoning("prefix\nA.</think>Answer.") == "Answer."
+        assert strip_inline_reasoning("intro <think>x</think>Conclusion.") == "intro Conclusion."
+        assert strip_inline_reasoning("<think>x</think>Answer.") == "Answer."
+        assert strip_inline_reasoning("<think>x</think>") == "<think>x</think>"  # left for the reject check
 
-    def test_plain_answers_are_untouched(self):
+    def test_a_leading_orphan_close_is_treated_as_a_trace(self):
         from lightrag.utils import strip_inline_reasoning
 
-        for text in ("Answer.", "", "no markup at all", "a < b and c > d"):
-            assert strip_inline_reasoning(text) == text
+        # What a streamed trace leaves once its leading frames were consumed.
+        assert strip_inline_reasoning("</think>Answer.") == "Answer."
+
+    def test_prose_that_merely_mentions_the_marker_survives(self):
+        from lightrag.utils import strip_inline_reasoning
+
+        # ``remove_think_tags`` deletes everything up to the first close tag, so
+        # it must not run on an answer that only talks about the marker.
+        for text in (
+            "Answer.",
+            "",
+            "no markup at all",
+            "a < b and c > d",
+            "the docs say </think> closes a block",
+            "参考 [1] 与 [2] 的结论。",
+        ):
+            assert strip_inline_reasoning(text) == text, text
 
     def test_truncation_marker_survives(self):
         from lightrag.utils import (
@@ -756,7 +768,7 @@ class TestInlineReasoningIsStrippedFromAnswers:
             strip_inline_reasoning,
         )
 
-        cleaned = strip_inline_reasoning(TruncatedResponse("A.</think>Answer."))
+        cleaned = strip_inline_reasoning(TruncatedResponse("<think>trace</think>Answer."))
         assert cleaned == "Answer."
         assert is_truncated_response(cleaned)
 

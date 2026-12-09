@@ -566,25 +566,36 @@ def _render_block_content(
         if table is None:
             return f"{{{{TBL:{key}}}}}"
         tb_id = table_id_by_key.get(key, "")
+        if table.rows is not None and _CELL_DRAWING_RE.search(
+            json.dumps(table.rows, ensure_ascii=False)
+        ):
+            # A JSON table whose cell text carries ``{{IMG:k}}``. The drawing
+            # has to be expanded into the cell so the sidecar entry is not
+            # reported as an orphan -- but the tag cannot be pasted into the
+            # already-encoded body: its ``id="…"`` quotes would break the JSON
+            # (observed: the body stopped parsing, so row splitting fell back
+            # to a character split). The rows are re-serialized with the
+            # expanded (and therefore JSON-escaped) cell text instead.
+            expanded_rows = [
+                [
+                    _CELL_DRAWING_RE.sub(
+                        lambda m: _drawing(m.group(1)), str(cell)
+                    )
+                    for cell in row
+                ]
+                if isinstance(row, list)
+                else [_CELL_DRAWING_RE.sub(lambda m: _drawing(m.group(1)), str(row))]
+                for row in table.rows
+            ]
+            return render_table_tag(tb_id, "json", table_body_for_rows(expanded_rows))
         if table.body_override is not None:
             # Verbatim block-text body — used by adapters that need to
             # preserve the parser's original whitespace/escaping (native
             # docx). Sidecar entry's ``content`` field still gets the
             # canonical ``table_body_for_rows`` encoding via
             # ``_table_item_dict``.
-            #
-            # A body may hold ``{{IMG:k}}`` for a picture inside a cell: the
-            # native adapter registers those as drawings of this block, but
-            # the placeholder sits in the table text, so it has to be expanded
-            # here or the drawing is reported as an orphan and its sidecar
-            # entry dropped.
             fmt = "json" if table.rows is not None else "html"
-            body = table.body_override
-            for drawing_key in set(_CELL_DRAWING_RE.findall(body)):
-                body = body.replace(
-                    f"{{{{IMG:{drawing_key}}}}}", _drawing(drawing_key)
-                )
-            return render_table_tag(tb_id, fmt, body)
+            return render_table_tag(tb_id, fmt, table.body_override)
         if table.rows is not None:
             return render_table_tag(tb_id, "json", table_body_for_rows(table.rows))
         return render_table_tag(tb_id, "html", table.html or "")

@@ -15,8 +15,19 @@ import * as React from 'react'
  * so it cannot fight a dialog that is still up.
  */
 export function useReleaseStaleScrollLock(open: boolean | undefined): void {
+  // Only an instance that has actually opened may release the lock. A dialog
+  // that mounts closed would otherwise arm the watchdog immediately, and its
+  // first tick can land while ANOTHER dialog is still animating in -- before
+  // that dialog's own `data-state="open"` node exists -- and clear a lock that
+  // is legitimately held.
+  const hasOpened = React.useRef(false)
+
   React.useEffect(() => {
-    if (open) return
+    if (open) {
+      hasOpened.current = true
+      return
+    }
+    if (!hasOpened.current) return
     let attempts = 0
     const timer = window.setInterval(() => {
       attempts += 1

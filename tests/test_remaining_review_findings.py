@@ -178,8 +178,19 @@ class TestDrawingInsideATableCell:
         )
         path = _write_docx(tmp_path / "named.docx", body)
         result = asyncio.run(_parse(path, tmp_path))
-        assert "<drawing " in (result.content or "")
-        assert 'format="png"' in (result.content or "")
+        text = result.content or ""
+        assert "<drawing " in text
+        # Inside a JSON table body the attributes arrive JSON-escaped
+        # (``format=\"png\"``); decode the body and check the real values.
+        import re
+
+        tag_match = re.search(r"(<table[^>]*>)(.*?)(</table>)", text, re.DOTALL)
+        assert tag_match, text[:200]
+        rows = json.loads(tag_match.group(2))
+        cell = rows[0][0]
+        assert "<drawing " in cell
+        assert 'format="png"' in cell
+        assert 'path="' in cell
 
 
 @pytest.mark.offline
@@ -316,3 +327,84 @@ class TestTableDrawingSurvivesChunking:
                 continue
             # The description that was appended must be closed here, not cut.
             assert "]" in body_text.split("[Image:", 1)[1], body_text[:200]
+
+
+@pytest.mark.offline
+class TestTableWithCellDrawingStaysValidJson:
+    """Expanding a cell drawing must not break the table's JSON body.
+
+    The first attempt pasted the rendered ``<drawing id="…">`` into the
+    already-encoded body. Its quotes are not JSON-escaped, so the body stopped
+    parsing: ``parse_table_tag`` returned None and the chunker silently fell
+    back to a character split for every such table. The rows are re-serialized
+    with the expanded cell text instead, so the tag arrives escaped.
+    """
+
+    def test_body_parses_and_carries_the_drawing(self, tmp_path):
+        from lightrag.table_markup import parse_table_tag
+
+        body = (
+            "<w:tbl><w:tblGrid><w:gridCol/></w:tblGrid>"
+            f"<w:tr><w:tc><w:p>{_DRAWING}</w:p></w:tc></w:tr></w:tbl>"
+        )
+        path = _write_docx(tmp_path / "jsonok.docx", body)
+        result = asyncio.run(_parse(path, tmp_path))
+
+        rows = [
+            json.loads(line)
+            for line in Path(result.blocks_path).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        content = next(r for r in rows if r.get("type") == "content")["content"]
+
+        import re
+
+        tag_match = re.search(r"(<table[^>]*>)(.*?)(</table>)", content, re.DOTALL)
+        assert tag_match, content[:200]
+
+        # The body must be valid JSON again.
+        decoded = json.loads(tag_match.group(2))
+        assert isinstance(decoded, list)
+        cell = decoded[0][0]
+        assert "<drawing " in cell
+        assert 'format="png"' in cell
+        assert 'path="' in cell
+
+        # And the shared reader agrees.
+        parsed = parse_table_tag(tag_match.group(0))
+        assert parsed is not None, "parse_table_tag rejected the rendered table"
+        assert "<drawing " in parsed[1][0][0]
+
+
+@pytest.mark.offline
+class TestDescriptionInjectionIntoATableCell:
+    """The VLM description must reach a drawing that lives in table JSON.
+
+    ``inject_image_descriptions`` looked for the plain ``<drawing id="…"``
+    spelling. A drawing inside a JSON table body carries escaped quotes
+    (``<drawing id=\\"…\\"``), so the tag was never found and a picture in a
+    cell was parsed, exported and analysed but its description stayed out of
+    the document.
+    """
+
+    def test_plain_and_escaped_tags_both_get_the_description(self):
+        from lightrag.image_analysis import inject_image_descriptions
+
+        plain = 'x <drawing id="im-1" format="png" /> y'
+        out_plain = inject_image_descriptions(plain, {"im-1": "DESC"})
+        assert "[Image: DESC]" in out_plain
+        assert out_plain.index("[Image: DESC]") > out_plain.index("/>")
+
+        # Inside a JSON body every quote of the tag is backslash-escaped.
+        escaped = json.dumps([["x <drawing id=\"im-1\" format=\"png\" /> y"]])
+        assert '\\"' in escaped, escaped
+        out_escaped = inject_image_descriptions(escaped, {"im-1": "DESC"})
+        assert "[Image: DESC]" in out_escaped
+        # Still valid JSON: the description carries no quotes of its own here.
+        assert isinstance(json.loads(out_escaped), list)
+
+    def test_an_unknown_key_is_left_alone(self):
+        from lightrag.image_analysis import inject_image_descriptions
+
+        text = 'x <drawing id="im-other" format="png" /> y'
+        assert inject_image_descriptions(text, {"im-1": "DESC"}) == text

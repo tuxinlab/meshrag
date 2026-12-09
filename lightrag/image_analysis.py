@@ -183,16 +183,18 @@ def inject_image_descriptions(text: str, descriptions: dict[str, str]) -> str:
         return text
 
     for key, description in descriptions.items():
-        tag = f'<drawing id="{key}"'
-        # Append after the whole self-closing tag.
-        idx = text.find(tag)
-        while idx != -1:
-            close = text.find("/>", idx)
-            if close == -1:
-                break
-            close += 2
-            text = f"{text[:close]} [Image: {description}]{text[close:]}"
-            idx = text.find(tag, close + len(description))
+        # A drawing inside a JSON table body has its quotes escaped
+        # (``<drawing id=\"im-1\"``), so the plain form never matches there and
+        # a picture in a table cell stayed undescribed. Try both spellings.
+        for tag in (f'<drawing id="{key}"', f'<drawing id=\\"{key}\\\"'):
+            idx = text.find(tag)
+            while idx != -1:
+                close = text.find("/>", idx)
+                if close == -1:
+                    break
+                close += 2
+                text = f"{text[:close]} [Image: {description}]{text[close:]}"
+                idx = text.find(tag, close + len(description))
         text = text.replace(f"{{{{IMG:{key}}}}}", f"[Image: {description}]")
     return text
 
