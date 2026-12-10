@@ -343,13 +343,13 @@ class UpdateResponse(BaseModel):
     """Response model for single document update operation
 
     Attributes:
-        status: Status of the operation (success, unchanged, not_found, fail)
+        status: Status of the operation (success, unchanged, not_found, busy, fail)
         message: Detailed message describing the operation result
         doc_id: Document ID (if operation was successful or unchanged)
         track_id: Tracking ID for monitoring processing status (if updated)
     """
 
-    status: Literal["success", "unchanged", "not_found", "fail"] = Field(
+    status: Literal["success", "unchanged", "not_found", "busy", "fail"] = Field(
         description="Status of the operation"
     )
     message: str = Field(description="Message describing the operation result")
@@ -2382,6 +2382,29 @@ async def pipeline_index_texts(
     await rag.apipeline_process_enqueue_documents()
 
 
+async def _pipeline_is_busy(rag: LightRAG) -> bool:
+    """Whether the ingestion pipeline currently holds this knowledge base.
+
+    A document update/overwrite is delete-then-insert, and that delete needs the
+    pipeline for itself. Checking before queueing the work keeps the API honest:
+    otherwise the request reports success while the deletion is silently
+    refused as ``not_allowed`` and the new text is lost (an overwrite would
+    even leave two rows sharing one file_path).
+
+    Without initialized shared dictionaries there is no pipeline state to read;
+    treat that as idle rather than failing the request.
+    """
+    from lightrag.kg.shared_storage import get_namespace_data
+
+    try:
+        pipeline_status = await get_namespace_data(
+            "pipeline_status", workspace=rag.workspace
+        )
+    except Exception:
+        return False
+    return bool(pipeline_status.get("busy", False))
+
+
 async def pipeline_update_document(
     rag: LightRAG,
     doc_id: str,
@@ -2418,7 +2441,13 @@ async def pipeline_update_document(
             await rag.apipeline_process_enqueue_documents()
 
         else:
-            logger.error(f"Failed to delete old document {doc_id}")
+            # The caller was told "success" when the task was queued, so this
+            # is the only place the failure can surface. Log the reason the
+            # deletion gave instead of a bare "failed".
+            logger.error(
+                f"Failed to delete old document {doc_id} before update "
+                f"(status={delete_result.status}): {delete_result.message}"
+            )
 
     except Exception as e:
         logger.error(f"Error in pipeline_update_document: {str(e)}")
@@ -3176,12 +3205,36 @@ def create_document_routes(
                     f"{pending_overwrite_delete_id} for file '{safe_filename}'"
                 )
                 try:
-                    await rag.adelete_by_doc_id(pending_overwrite_delete_id)
+                    if await _pipeline_is_busy(rag):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "Cannot overwrite a document while the pipeline is "
+                                "processing documents. Retry once it is idle."
+                            ),
+                        )
+                    overwrite_delete = await rag.adelete_by_doc_id(
+                        pending_overwrite_delete_id
+                    )
+                    if overwrite_delete.status not in ("success", "not_found"):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "Overwrite aborted: the existing document could not "
+                                f"be removed ({overwrite_delete.message})"
+                            ),
+                        )
+                except HTTPException:
+                    # 新文件尚未入队，清理刚落盘的文件，避免残留
+                    try:
+                        file_path.unlink()
+                    except OSError:
+                        pass
+                    raise
                 except Exception as del_err:
                     logger.error(
                         f"Failed to delete existing document {pending_overwrite_delete_id}: {del_err}"
                     )
-                    # 新文件尚未入队，清理刚落盘的文件，避免残留
                     try:
                         file_path.unlink()
                     except OSError:
@@ -3272,8 +3325,24 @@ def create_document_routes(
                                 f"Overwrite mode: deleting existing document {existing_doc_id} "
                                 f"for file_source '{request.file_source}'"
                             )
+                            # The delete needs the pipeline for itself. While a
+                            # job holds it adelete_by_doc_id answers not_allowed
+                            # WITHOUT raising, so falling through used to enqueue
+                            # the new text next to the old document and leave two
+                            # rows with the same file_path.
+                            if await _pipeline_is_busy(rag):
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail=(
+                                        "Cannot overwrite a document while the "
+                                        "pipeline is processing documents. Retry "
+                                        "once it is idle."
+                                    ),
+                                )
                             try:
-                                await rag.adelete_by_doc_id(existing_doc_id)
+                                delete_result = await rag.adelete_by_doc_id(
+                                    existing_doc_id
+                                )
                             except Exception as del_err:
                                 logger.error(
                                     f"Failed to delete existing document {existing_doc_id}: {del_err}"
@@ -3281,6 +3350,21 @@ def create_document_routes(
                                 raise HTTPException(
                                     status_code=500,
                                     detail=f"Failed to delete existing document: {del_err}",
+                                )
+                            if delete_result.status not in ("success", "not_found"):
+                                # Refuse instead of enqueueing on top of a
+                                # document that is still there.
+                                logger.error(
+                                    f"Overwrite of {existing_doc_id} could not delete "
+                                    f"the old document (status={delete_result.status}): "
+                                    f"{delete_result.message}"
+                                )
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail=(
+                                        "Overwrite aborted: the existing document "
+                                        f"could not be removed ({delete_result.message})"
+                                    ),
                                 )
                     else:
                         # 默认行为：返回 duplicated
@@ -3303,7 +3387,25 @@ def create_document_routes(
                         f"Overwrite mode: deleting existing document with same content {content_doc_id}"
                     )
                     try:
-                        await rag.adelete_by_doc_id(content_doc_id)
+                        if await _pipeline_is_busy(rag):
+                            raise HTTPException(
+                                status_code=409,
+                                detail=(
+                                    "Cannot overwrite a document while the pipeline "
+                                    "is processing documents. Retry once it is idle."
+                                ),
+                            )
+                        overwrite_delete = await rag.adelete_by_doc_id(content_doc_id)
+                        if overwrite_delete.status not in ("success", "not_found"):
+                            raise HTTPException(
+                                status_code=409,
+                                detail=(
+                                    "Overwrite aborted: the existing document could "
+                                    f"not be removed ({overwrite_delete.message})"
+                                ),
+                            )
+                    except HTTPException:
+                        raise
                     except Exception as del_err:
                         logger.error(
                             f"Failed to delete existing document {content_doc_id}: {del_err}"
@@ -3339,6 +3441,9 @@ def create_document_routes(
                 message="Text successfully received. Processing will continue in background.",
                 track_id=track_id,
             )
+        except HTTPException:
+            # Refusals such as a busy pipeline must keep their status code.
+            raise
         except Exception as e:
             logger.error(f"Error /documents/text: {str(e)}")
             logger.error(traceback.format_exc())
@@ -3404,7 +3509,32 @@ def create_document_routes(
                                         f"for file_source '{file_source}'"
                                     )
                                     try:
-                                        await rag.adelete_by_doc_id(existing_doc_id)
+                                        if await _pipeline_is_busy(rag):
+                                            raise HTTPException(
+                                                status_code=409,
+                                                detail=(
+                                                    "Cannot overwrite a document while "
+                                                    "the pipeline is processing documents. "
+                                                    "Retry once it is idle."
+                                                ),
+                                            )
+                                        overwrite_delete = (
+                                            await rag.adelete_by_doc_id(existing_doc_id)
+                                        )
+                                        if overwrite_delete.status not in (
+                                            "success",
+                                            "not_found",
+                                        ):
+                                            raise HTTPException(
+                                                status_code=409,
+                                                detail=(
+                                                    "Overwrite aborted: the existing "
+                                                    "document could not be removed "
+                                                    f"({overwrite_delete.message})"
+                                                ),
+                                            )
+                                    except HTTPException:
+                                        raise
                                     except Exception as del_err:
                                         logger.error(
                                             f"Failed to delete existing document {existing_doc_id}: {del_err}"
@@ -3437,7 +3567,29 @@ def create_document_routes(
                             f"Overwrite mode: deleting existing document with same content {content_doc_id}"
                         )
                         try:
-                            await rag.adelete_by_doc_id(content_doc_id)
+                            if await _pipeline_is_busy(rag):
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail=(
+                                        "Cannot overwrite a document while the "
+                                        "pipeline is processing documents. Retry "
+                                        "once it is idle."
+                                    ),
+                                )
+                            overwrite_delete = await rag.adelete_by_doc_id(
+                                content_doc_id
+                            )
+                            if overwrite_delete.status not in ("success", "not_found"):
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail=(
+                                        "Overwrite aborted: the existing document "
+                                        "could not be removed "
+                                        f"({overwrite_delete.message})"
+                                    ),
+                                )
+                        except HTTPException:
+                            raise
                         except Exception as del_err:
                             logger.error(
                                 f"Failed to delete existing document {content_doc_id}: {del_err}"
@@ -3473,6 +3625,9 @@ def create_document_routes(
                 message="Texts successfully received. Processing will continue in background.",
                 track_id=track_id,
             )
+        except HTTPException:
+            # Refusals such as a busy pipeline must keep their status code.
+            raise
         except Exception as e:
             logger.error(f"Error /documents/texts: {str(e)}")
             logger.error(traceback.format_exc())
@@ -4084,6 +4239,19 @@ def create_document_routes(
                     doc_id=doc_id,
                 )
 
+            # 更新是通过"先删后插"实现的，删除需要独占管道。管道忙碌时删除会被
+            # 拒绝（adelete_by_doc_id 返回 not_allowed），而后台任务无从把失败告
+            # 知调用方 —— 接口已经返回 success 了。先在这里拒绝，用户才知道要重试。
+            if await _pipeline_is_busy(rag):
+                return UpdateResponse(
+                    status="busy",
+                    message=(
+                        "Cannot update a document while the pipeline is processing "
+                        "documents. Retry once it is idle."
+                    ),
+                    doc_id=doc_id,
+                )
+
             # 内容有变化，执行更新
             track_id = generate_track_id("update")
 
@@ -4172,6 +4340,23 @@ def create_document_routes(
                             )
                         )
                         unchanged_count += 1
+                        continue
+
+                    # Same delete-then-insert constraint as the single update:
+                    # a busy pipeline refuses the delete and the background task
+                    # cannot report that back, so refuse up front.
+                    if await _pipeline_is_busy(rag):
+                        details.append(
+                            UpdateDetail(
+                                file_source=item.file_source,
+                                status="fail",
+                                message=(
+                                    "Cannot update while the pipeline is processing "
+                                    "documents. Retry once it is idle."
+                                ),
+                                doc_id=doc_id,
+                            )
+                        )
                         continue
 
                     track_id = generate_track_id("update")

@@ -1218,6 +1218,151 @@ def test_document_update_success(server_client, mock_doc_store):
 
 
 @pytest.mark.offline
+def test_document_update_refused_while_the_pipeline_is_busy(
+    server_client, mock_doc_store, monkeypatch
+):
+    """A busy pipeline would silently drop the update.
+
+    The update is delete-then-insert, and that delete needs the pipeline for
+    itself. While another job holds it, ``adelete_by_doc_id`` answers
+    ``not_allowed``; the endpoint had already replied "success", so the new
+    text was lost with only a log line behind it.
+    """
+    from lightrag.api.routers import document_routes
+
+    rag = _mock_rag()
+    mock_doc_store.get_doc_by_file_path = AsyncMock(
+        return_value={"status": "processed"}
+    )
+    mock_doc_store.get_doc_id_by_file_path = AsyncMock(return_value="doc-9")
+    rag.full_docs = MagicMock()
+    rag.full_docs.get_by_id = AsyncMock(return_value={"content": "old content"})
+
+    monkeypatch.setattr(
+        document_routes, "_pipeline_is_busy", AsyncMock(return_value=True)
+    )
+    # The instance is shared by the whole module, so count deltas rather than
+    # asserting a clean history.
+    calls_before = rag.adelete_by_doc_id.call_count
+
+    resp = server_client.put(
+        "/documents/text/update?kb_id=default",
+        json={"text": "new content", "file_source": "note.txt"},
+    )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "busy", body
+    assert "pipeline" in body["message"].lower()
+    # Nothing was queued: no delete was attempted behind the refusal.
+    assert rag.adelete_by_doc_id.call_count == calls_before
+
+
+@pytest.mark.offline
+def test_document_batch_update_marks_busy_items_as_failed(
+    server_client, mock_doc_store, monkeypatch
+):
+    from lightrag.api.routers import document_routes
+
+    rag = _mock_rag()
+    mock_doc_store.get_doc_by_file_path = AsyncMock(
+        return_value={"status": "processed"}
+    )
+    mock_doc_store.get_doc_id_by_file_path = AsyncMock(return_value="doc-9")
+    rag.full_docs = MagicMock()
+    rag.full_docs.get_by_id = AsyncMock(return_value={"content": "old content"})
+
+    monkeypatch.setattr(
+        document_routes, "_pipeline_is_busy", AsyncMock(return_value=True)
+    )
+    calls_before = rag.adelete_by_doc_id.call_count
+
+    resp = server_client.put(
+        "/documents/texts/update?kb_id=default",
+        json={"items": [{"text": "new content", "file_source": "note.txt"}]},
+    )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["updated_count"] == 0, body
+    assert body["details"][0]["status"] == "fail"
+    assert "pipeline" in body["details"][0]["message"].lower()
+    assert rag.adelete_by_doc_id.call_count == calls_before
+
+
+@pytest.mark.offline
+def test_insert_text_overwrite_is_refused_while_the_pipeline_is_busy(
+    server_client, mock_doc_store, monkeypatch
+):
+    """Overwriting during ingestion used to duplicate the document.
+
+    The overwrite path deletes the old row before enqueueing the new text.
+    ``adelete_by_doc_id`` answers ``not_allowed`` (without raising) while a job
+    holds the pipeline, so execution fell straight through to the enqueue and
+    the knowledge base ended up with two rows sharing one file_path.
+    """
+    from lightrag.api.routers import document_routes
+
+    rag = _mock_rag()
+    mock_doc_store.get_doc_by_file_path = AsyncMock(
+        return_value={"status": "processed", "track_id": "t-1"}
+    )
+    mock_doc_store.get_doc_id_by_file_path = AsyncMock(return_value="doc-9")
+    rag.full_docs = MagicMock()
+    rag.full_docs.get_by_id = AsyncMock(return_value={"content": "old content"})
+
+    monkeypatch.setattr(
+        document_routes, "_pipeline_is_busy", AsyncMock(return_value=True)
+    )
+    calls_before = rag.apipeline_enqueue_documents.call_count
+
+    resp = server_client.post(
+        "/documents/text?kb_id=default&overwrite=true",
+        json={"text": "replacement text", "file_source": "note.txt"},
+    )
+
+    assert resp.status_code == 409, resp.text
+    assert "pipeline" in resp.json()["detail"].lower()
+    # Nothing was enqueued: the duplicate cannot be created.
+    assert rag.apipeline_enqueue_documents.call_count == calls_before
+
+
+@pytest.mark.offline
+def test_insert_text_overwrite_aborts_when_the_delete_is_refused(
+    server_client, mock_doc_store, monkeypatch
+):
+    """A refused delete must abort instead of enqueueing a second copy."""
+    from lightrag.api.routers import document_routes
+    from lightrag.base import DeletionResult
+
+    rag = _mock_rag()
+    mock_doc_store.get_doc_by_file_path = AsyncMock(
+        return_value={"status": "processed", "track_id": "t-1"}
+    )
+    mock_doc_store.get_doc_id_by_file_path = AsyncMock(return_value="doc-9")
+    rag.full_docs = MagicMock()
+    rag.full_docs.get_by_id = AsyncMock(return_value={"content": "old content"})
+    rag.adelete_by_doc_id = AsyncMock(
+        return_value=DeletionResult(
+            status="not_allowed", doc_id="doc-9", message="job is not a deletion job"
+        )
+    )
+
+    monkeypatch.setattr(
+        document_routes, "_pipeline_is_busy", AsyncMock(return_value=False)
+    )
+    calls_before = rag.apipeline_enqueue_documents.call_count
+
+    resp = server_client.post(
+        "/documents/text?kb_id=default&overwrite=true",
+        json={"text": "replacement text", "file_source": "note.txt"},
+    )
+
+    assert resp.status_code == 409, resp.text
+    assert rag.apipeline_enqueue_documents.call_count == calls_before
+
+
+@pytest.mark.offline
 def test_document_update_not_found(server_client, mock_doc_store):
     resp = server_client.put(
         "/documents/text/update?kb_id=default",

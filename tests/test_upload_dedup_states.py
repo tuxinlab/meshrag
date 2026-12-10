@@ -419,6 +419,15 @@ class TestOverwriteDeferredDeletion:
                 "file_path": "other.txt",
             }
         )
+        # The overwrite path now verifies the delete actually happened; a bare
+        # AsyncMock would report a Mock status and be treated as a refusal.
+        from lightrag.base import DeletionResult
+
+        mock_rag.adelete_by_doc_id = AsyncMock(
+            return_value=DeletionResult(
+                status="success", doc_id="doc-old", message="deleted"
+            )
+        )
 
         resp, background_tasks = await call_upload(
             content=b"new content", overwrite=True
