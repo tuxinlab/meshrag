@@ -1609,6 +1609,39 @@ class TestMultiKbQueryPaths:
         assert text and text != "Query failed"
 
     @pytest.mark.asyncio
+    async def test_multi_kb_query_reports_a_base_deleted_mid_query(
+        self, mock_query_param, mock_rag_factory
+    ):
+        """A base dropped while the query ran is a conflict, not a fault.
+
+        Deleting a knowledge base tears down its shared namespaces; an
+        in-flight query still writing the response cache then raises
+        "Namespace ... not found in update flags". That surfaced as a 500.
+        """
+        from lightrag.api.rag_manager import (
+            KnowledgeBaseDeletedDuringOperation,
+            RAGManager,
+        )
+
+        manager = RAGManager(rag_factory=lambda kb_id: mock_rag_factory())
+        mock_rag = MagicMock()
+        mock_rag.aquery_llm = AsyncMock(
+            return_value={
+                "status": "failure",
+                "message": (
+                    "Query failed: Namespace race_kb:llm_response_cache "
+                    "not found in update flags"
+                ),
+                "metadata": {"failure_reason": "exception", "error_type": "ValueError"},
+                "llm_response": {"content": None, "is_streaming": False},
+            }
+        )
+        manager._instances["kb1"] = mock_rag
+
+        with pytest.raises(KnowledgeBaseDeletedDuringOperation):
+            await manager.multi_kb_query("query", ["kb1"], mock_query_param)
+
+    @pytest.mark.asyncio
     async def test_multi_kb_query_only_external_rag_single(
         self, mock_query_param, mock_rag_factory
     ):

@@ -34,6 +34,22 @@ class UnknownKnowledgeBaseError(ValueError):
     """
 
 
+class KnowledgeBaseDeletedDuringOperation(RuntimeError):
+    """The knowledge base was dropped while a query was running.
+
+    Deleting a base tears down its shared namespaces; an in-flight query that
+    is still writing (the LLM response cache, for one) then fails with an
+    internal ValueError. That is a conflict with a concurrent request, not a
+    server fault, so the API layer answers 409 instead of 500.
+    """
+
+
+def _namespace_vanished(exc: BaseException) -> bool:
+    """Whether ``exc`` means the KB's shared namespaces were torn down mid-call."""
+    text = str(exc)
+    return "not found in update flags" in text or "Shared dictionaries not initialized" in text
+
+
 class RAGManager:
     """Manages multiple LightRAG instances, each representing a distinct knowledge base."""
 
@@ -1214,6 +1230,16 @@ class RAGManager:
                         # Never raise a bare "Query failed": the reason the
                         # underlying query failed is what the caller needs.
                         message = (result.get("message") or "").strip()
+                        error_type = (result.get("metadata") or {}).get("error_type")
+                        if error_type == "ValueError" or _namespace_vanished(
+                            Exception(message)
+                        ):
+                            # The base was dropped while this query ran; that is
+                            # a conflict, not a server fault.
+                            raise KnowledgeBaseDeletedDuringOperation(
+                                f"Knowledge base '{kb_ids[0]}' was deleted while the "
+                                "query was running"
+                            )
                         raise Exception(message or "Query failed without a reason")
                 if unknown_kb_ids and isinstance(result, dict):
                     # This fast path returns the single KB's payload verbatim;

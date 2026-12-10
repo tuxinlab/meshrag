@@ -11,7 +11,10 @@ from typing import Any, Dict, List, Literal, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator, model_validator
 from lightrag.base import QueryParam
-from lightrag.api.rag_manager import UnknownKnowledgeBaseError
+from lightrag.api.rag_manager import (
+    KnowledgeBaseDeletedDuringOperation,
+    UnknownKnowledgeBaseError,
+)
 from lightrag.api.utils_api import get_combined_auth_dependency
 from lightrag.query_validation import validate_query_not_empty, validate_rag_query
 from lightrag.utils import logger
@@ -753,6 +756,10 @@ def create_query_routes(
             # Validation errors (unknown model profile / external KB, unknown
             # knowledge base ids) keep their 4xx status instead of a blanket 500.
             raise
+        except KnowledgeBaseDeletedDuringOperation as e:
+            # The base vanished mid-query. 409 tells the caller to retry
+            # against a live base instead of reporting a server fault.
+            raise HTTPException(status_code=409, detail=str(e))
         except UnknownKnowledgeBaseError:
             # Echo the requested ids instead of the exception text, which may
             # embed internal details (flagged as stack-trace exposure).
@@ -1123,7 +1130,11 @@ def create_query_routes(
                                     yield f"{json.dumps({'response': chunk})}\n"
                         except Exception as e:
                             logger.error(f"Streaming error: {str(e)}")
-                            yield f"{json.dumps({'error': 'Internal streaming error'})}\n"
+                            # Say what happened: a bare "internal error" is
+                            # indistinguishable from a bug when the real cause
+                            # is a base deleted mid-stream.
+                            detail = str(e).strip() or type(e).__name__
+                            yield f"{json.dumps({'error': f'Streaming error: {detail}'})}\n"
                 else:
                     # Non-streaming mode: send complete response in one message
                     response_content = llm_response.get("content", "")
@@ -1153,6 +1164,10 @@ def create_query_routes(
             # Validation errors (unknown model profile / external KB, unknown
             # knowledge base ids) keep their 4xx status instead of a blanket 500.
             raise
+        except KnowledgeBaseDeletedDuringOperation as e:
+            # The base vanished mid-query. 409 tells the caller to retry
+            # against a live base instead of reporting a server fault.
+            raise HTTPException(status_code=409, detail=str(e))
         except UnknownKnowledgeBaseError:
             # Echo the requested ids instead of the exception text, which may
             # embed internal details (flagged as stack-trace exposure).
@@ -1610,6 +1625,10 @@ def create_query_routes(
             # Validation errors (unknown model profile / external KB, unknown
             # knowledge base ids) keep their 4xx status instead of a blanket 500.
             raise
+        except KnowledgeBaseDeletedDuringOperation as e:
+            # The base vanished mid-query. 409 tells the caller to retry
+            # against a live base instead of reporting a server fault.
+            raise HTTPException(status_code=409, detail=str(e))
         except UnknownKnowledgeBaseError:
             # Echo the requested ids instead of the exception text, which may
             # embed internal details (flagged as stack-trace exposure).
