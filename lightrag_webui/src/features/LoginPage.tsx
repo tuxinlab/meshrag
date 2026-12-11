@@ -225,7 +225,7 @@ const LoginPage = () => {
             {needsApiKey ? (
               <div className="space-y-2">
                 <label htmlFor="api-key-input" className="text-sm font-medium">
-                  {t('apiKeyAlert.title')}
+                  {t('apiKeyAlert.label')}
                 </label>
                 <Input
                   id="api-key-input"
@@ -273,11 +273,9 @@ const LoginPage = () => {
               className="w-full h-11 text-base font-medium mt-2"
               disabled={loading}
             >
-              {loading
-                ? t('login.loggingIn')
-                : needsApiKey
-                  ? t('apiKeyAlert.save')
-                  : t('login.loginButton')}
+              {/* Both forms sign in; the key is the credential, not a setting
+                  to save, so the label matches the account form. */}
+              {loading ? t('login.loggingIn') : t('login.loginButton')}
             </Button>
           </form>
         </CardContent>

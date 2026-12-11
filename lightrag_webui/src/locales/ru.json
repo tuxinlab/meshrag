@@ -627,6 +627,7 @@
     "loading": "Загрузка документации API..."
   },
   "apiKeyAlert": {
+    "label": "Ключ API",
     "title": "Требуется API ключ",
     "description": "Пожалуйста, введите ваш API ключ для доступа к сервису",
     "placeholder": "Введите ваш API ключ",

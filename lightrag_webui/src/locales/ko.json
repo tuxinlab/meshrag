@@ -627,6 +627,7 @@
     "loading": "API 문서 로드 중..."
   },
   "apiKeyAlert": {
+    "label": "API 키",
     "title": "API 키가 필요합니다",
     "description": "서비스에 액세스하려면 API 키를 입력하세요",
     "placeholder": "API 키 입력",

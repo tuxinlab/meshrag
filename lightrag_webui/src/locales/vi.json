@@ -627,6 +627,7 @@
     "loading": "Đang tải tài liệu API..."
   },
   "apiKeyAlert": {
+    "label": "Khóa API",
     "title": "Cần Có Khóa API",
     "description": "Vui lòng nhập khóa API để truy cập dịch vụ",
     "placeholder": "Nhập khóa API của bạn",

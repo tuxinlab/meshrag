@@ -627,6 +627,7 @@
     "loading": "Loading API Documentation..."
   },
   "apiKeyAlert": {
+    "label": "API Key",
     "title": "API Key is required",
     "description": "Please enter your API key to access the service",
     "placeholder": "Enter your API key",

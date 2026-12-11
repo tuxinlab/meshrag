@@ -627,6 +627,7 @@
     "loading": "API-Dokumentation wird geladen..."
   },
   "apiKeyAlert": {
+    "label": "API-Schlüssel",
     "title": "API-Schlüssel ist erforderlich",
     "description": "Bitte geben Sie Ihren API-Schlüssel ein, um auf den Dienst zuzugreifen",
     "placeholder": "API-Schlüssel eingeben",

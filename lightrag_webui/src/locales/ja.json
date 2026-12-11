@@ -627,6 +627,7 @@
     "loading": "APIドキュメントを読み込み中..."
   },
   "apiKeyAlert": {
+    "label": "APIキー",
     "title": "APIキーが必要です",
     "description": "サービスにアクセスするには、APIキーを入力してください",
     "placeholder": "APIキーを入力",
