@@ -107,8 +107,12 @@ const pulseStyle = `
 /* Tooltip styles */
 .tooltip-container {
   position: relative;
-  overflow: visible !important;
 }
+/* No overflow:visible !important on .tooltip-container. It defeated every
+   truncate in the table, so long IDs and summaries decided their own column
+   width and the table grew past its container. The tooltip itself is
+   position:fixed and is placed in JS from getBoundingClientRect, so it does
+   not need an ancestor to stop clipping. */
 
 .tooltip {
   position: fixed; /* Use fixed positioning to escape overflow constraints */
@@ -1242,7 +1246,8 @@ export default function DocumentManager() {
         <Card className="flex-1 flex flex-col border rounded-md min-h-0 mb-2">
           <CardHeader className="flex-none py-2 px-4">
             <div className="flex justify-between items-center">
-              <CardTitle>{t('documentPanel.documentManager.uploadedTitle')}</CardTitle>
+              {/* A heading inside the documents card, not a page title. */}
+              <CardTitle className="text-lg">{t('documentPanel.documentManager.uploadedTitle')}</CardTitle>
               <div className="flex items-center gap-2">
                 <div className="flex gap-1" dir={i18n.dir()}>
                   <Button
@@ -1376,12 +1381,16 @@ export default function DocumentManager() {
             {docs && (
               <div className="absolute inset-0 flex flex-col p-0">
                 <div className="absolute inset-[-1px] flex flex-col p-0 border rounded-md border-gray-200 dark:border-gray-700 overflow-hidden">
-                  <Table className="w-full">
+                  {/* table-fixed makes the column widths authoritative. With
+                      the default `auto` layout a long summary decided its own
+                      column width, so the table grew to 4x its container and
+                      the right-hand columns were clipped. */}
+                  <Table className="w-full table-fixed">
                     <TableHeader className="sticky top-0 bg-background z-10 shadow-sm">
                       <TableRow className="border-b bg-card/95 backdrop-blur supports-[backdrop-filter]:bg-card/75 shadow-[inset_0_-1px_0_rgba(0,0,0,0.1)]">
                         <TableHead
                           onClick={() => handleSort('id')}
-                          className="cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-800 select-none"
+                          className="w-[140px] cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-800 select-none"
                         >
                           <div className="flex items-center">
                             {showFileName
@@ -1395,13 +1404,13 @@ export default function DocumentManager() {
                             )}
                           </div>
                         </TableHead>
-                        <TableHead>{t('documentPanel.documentManager.columns.summary')}</TableHead>
-                        <TableHead>{t('documentPanel.documentManager.columns.status')}</TableHead>
-                        <TableHead>{t('documentPanel.documentManager.columns.length')}</TableHead>
-                        <TableHead>{t('documentPanel.documentManager.columns.chunks')}</TableHead>
+                        <TableHead className="w-[200px]">{t('documentPanel.documentManager.columns.summary')}</TableHead>
+                        <TableHead className="w-24">{t('documentPanel.documentManager.columns.status')}</TableHead>
+                        <TableHead className="w-16">{t('documentPanel.documentManager.columns.length')}</TableHead>
+                        <TableHead className="w-16">{t('documentPanel.documentManager.columns.chunks')}</TableHead>
                         <TableHead
                           onClick={() => handleSort('created_at')}
-                          className="cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-800 select-none"
+                          className="w-[175px] cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-800 select-none"
                         >
                           <div className="flex items-center">
                             {t('documentPanel.documentManager.columns.created')}
@@ -1414,7 +1423,7 @@ export default function DocumentManager() {
                         </TableHead>
                         <TableHead
                           onClick={() => handleSort('updated_at')}
-                          className="cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-800 select-none"
+                          className="w-[175px] cursor-pointer hover:bg-gray-200 dark:hover:bg-gray-800 select-none"
                         >
                           <div className="flex items-center">
                             {t('documentPanel.documentManager.columns.updated')}
@@ -1428,7 +1437,7 @@ export default function DocumentManager() {
                         <TableHead className="w-12 text-center">
                           {t('documentPanel.documentManager.columns.actions', { defaultValue: 'Actions' })}
                         </TableHead>
-                        <TableHead className="w-16 text-center">
+                        <TableHead className="w-11 text-center">
                           {t('documentPanel.documentManager.columns.select')}
                         </TableHead>
                       </TableRow>
@@ -1436,10 +1445,10 @@ export default function DocumentManager() {
                     <TableBody className="text-sm overflow-auto">
                       {filteredAndSortedDocs && filteredAndSortedDocs.map((doc) => (
                         <TableRow key={doc.id}>
-                          <TableCell className="truncate font-mono overflow-visible max-w-[250px]">
+                          <TableCell className="w-[140px] truncate font-mono">
                             {showFileName ? (
                               <>
-                                <div className="group relative overflow-visible tooltip-container">
+                                <div className="group tooltip-container relative overflow-hidden">
                                   <div className="truncate">
                                     {getDisplayFileName(doc, 30)}
                                   </div>
@@ -1450,7 +1459,7 @@ export default function DocumentManager() {
                                 <div className="text-xs text-gray-500">{doc.id}</div>
                               </>
                             ) : (
-                              <div className="group relative overflow-visible tooltip-container">
+                              <div className="group tooltip-container relative overflow-hidden">
                                 <div className="truncate">
                                   {doc.id}
                                 </div>
@@ -1460,8 +1469,12 @@ export default function DocumentManager() {
                               </div>
                             )}
                           </TableCell>
-                          <TableCell className="max-w-xs min-w-45 truncate overflow-visible">
-                            <div className="group relative overflow-visible tooltip-container">
+                          <TableCell className="w-[200px]">
+                            {/* The tooltip is position:fixed, so it escapes
+                                clipping on its own. The wrapper must still
+                                clip, or the full summary width decides this
+                                column and the table grows past its container. */}
+                            <div className="group tooltip-container relative overflow-hidden">
                               <div className="truncate">
                                 {doc.content_summary}
                               </div>
@@ -1471,7 +1484,7 @@ export default function DocumentManager() {
                             </div>
                           </TableCell>
                           <TableCell>
-                            <div className="group relative flex items-center overflow-visible tooltip-container">
+                            <div className="group tooltip-container flex items-center">
                               {doc.status === 'processed' && (
                                 <span className="text-green-600">{t('documentPanel.documentManager.status.completed')}</span>
                               )}
@@ -1531,11 +1544,10 @@ export default function DocumentManager() {
                               <PencilIcon className="size-3.5" />
                             </Button>
                           </TableCell>
-                          <TableCell className="text-center">
+                          <TableCell className="w-11 text-center">
                             <Checkbox
                               checked={selectedDocIds.includes(doc.id)}
                               onCheckedChange={(checked) => handleDocumentSelect(doc.id, checked === true)}
-                              // disabled={doc.status !== 'processed'}
                               className="mx-auto"
                             />
                           </TableCell>

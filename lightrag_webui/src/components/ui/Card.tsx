@@ -24,7 +24,10 @@ const CardTitle = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivE
   ({ className, ...props }, ref) => (
     <div
       ref={ref}
-      className={cn('leading-none font-semibold tracking-tight', className)}
+      // `text-2xl` is the shadcn base. Without it every card heading inherited
+      // the 16px body size, so page titles sat at the same size as their own
+      // body copy and the hierarchy was gone.
+      className={cn('text-2xl leading-none font-semibold tracking-tight', className)}
       {...props}
     />
   )
