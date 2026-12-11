@@ -4,6 +4,26 @@ All notable changes to MeshRAG are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.4.1] — 2026-12-11
+
+打包修正：`defusedxml` 在 1.4.0 中被放进了核心依赖，而它只被 API 层的文档
+解析器使用。移到 `[api]` extra，与 `python-docx` / `openpyxl` / `python-pptx`
+/ `pypdf` 放在一起，`pip install meshrag` 不再为此多装一个用不到的包。
+
+Packaging fix: `defusedxml` landed in the core dependencies of 1.4.0, but only
+the API layer's document parsers import it. It now sits in the `[api]` extra
+alongside `python-docx` / `openpyxl` / `python-pptx` / `pypdf`, so
+`pip install meshrag` no longer pulls in a package it never uses.
+
+### Fixed / 修复
+
+- `defusedxml` 归位到 `[api]` extra。纯核心安装验证：`import lightrag` 正常，
+  且不再包含 `defusedxml`；`pip install meshrag[api]` 验证：DOCX 解析模块
+  可正常加载。
+  `defusedxml` moved to the `[api]` extra. Verified with a clean core install
+  (`import lightrag` works, `defusedxml` absent) and a clean `[api]` install
+  (the DOCX parser module imports).
+
 ## [1.4.0] — 2026-12-11
 
 功能发布：新增三条 ingestion 路径（原生 DOCX 解析、语义分块、VLM 图片描述）、
