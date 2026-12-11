@@ -174,7 +174,7 @@ function App() {
     <ThemeProvider>
       {initializing ? (
       // Loading state mirroring the rail + header shell so hydration does not shift the layout
-        <div className="flex h-screen w-screen overflow-hidden">
+        <div className="flex h-screen w-full overflow-hidden">
           <div
             aria-hidden="true"
             className={cn('bg-card border-r shrink-0', sidebarCollapsed ? 'w-14' : 'w-52')}
@@ -202,7 +202,7 @@ function App() {
         </div>
       ) : (
       // Main content after initialization
-        <main className="flex h-screen w-screen overflow-hidden">
+        <main className="flex h-screen w-full overflow-hidden">
           <Tabs
             defaultValue={currentTab}
             className="!m-0 flex grow !p-0 overflow-hidden"
