@@ -214,7 +214,10 @@ const GraphViewer = () => {
 
         <FocusOnNode node={autoFocusedNode} move={moveToSelectedNode} />
 
-        <div className="absolute top-2 left-2 flex items-start gap-2">
+        {/* z-10 keeps the controls above the canvas. Without it the graph's
+            own node labels were drawn underneath the search box and the
+            toolbar read as transparent clutter on top of the graph. */}
+        <div className="absolute top-2 left-2 z-10 flex items-start gap-2">
           <GraphLabels />
           <GraphFileFilter />
           {showNodeSearchBar && !isThemeSwitching && (
