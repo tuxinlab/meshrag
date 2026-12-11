@@ -23,11 +23,6 @@ classifiers = [
 dependencies = [
     "aiohttp",
     "configparser",
-    # The native DOCX/ODF parser and the markdown XML path read OOXML through
-    # defusedxml, which also blocks XML entity-expansion bombs. It used to
-    # arrive only as a transitive dependency of docling, so a plain
-    # `pip install -e .[api]` shipped without a DOCX parser at all.
-    "defusedxml>=0.7.1",
     "google-api-core>=2.0.0,<3.0.0",
     "google-genai>=1.0.0,<2.0.0",
     "json_repair",
@@ -103,6 +98,11 @@ api = [
     "pypdf>=6.21.4,<7",             # PDF processing (6.21.4 patches the GHSA PDF-parsing series; v7 deferred)
     "python-docx>=0.8.11,<2.0.0",  # DOCX processing
     "python-pptx>=0.6.21,<2.0.0",  # PPTX processing
+    # The native DOCX/ODF parser and the markdown XML path read OOXML through
+    # defusedxml, which also blocks XML entity-expansion bombs. Declared here
+    # rather than only relying on docling to pull it in transitively, so a
+    # `pip install meshrag[api]` always has a working DOCX parser.
+    "defusedxml>=0.7.1",
 ]
 
 # Advanced document processing engine (optional)
