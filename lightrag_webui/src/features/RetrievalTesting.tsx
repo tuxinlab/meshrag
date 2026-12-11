@@ -116,7 +116,11 @@ const numericProgressKeys = [
 
 const formatProgress = (
   frame: QueryProgressFrame,
-  t: (key: string, options?: Record<string, unknown>) => string
+  // i18next 27 tightened `TFunction`: its options parameter now requires the
+  // options object rather than accepting a bare `Record<string, unknown>`.
+  // Only `defaultValue` is used here, so pinning that keeps the helper
+  // independent of i18next's generic signature.
+  t: (key: string, options: { defaultValue: string }) => string
 ): string => {
   const stage = t(`retrievePanel.retrieval.progressStages.${frame.stage}`, {
     defaultValue: frame.stage
