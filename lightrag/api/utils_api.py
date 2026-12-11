@@ -4,6 +4,7 @@ Utility functions for the LightRAG API.
 
 import os
 import argparse
+import hmac
 from typing import Optional, List, Tuple
 import sys
 import time
@@ -117,9 +118,14 @@ def get_combined_auth_dependency(api_key: Optional[str] = None):
         # 1. Check if path is in whitelist
         path = request.url.path
         for pattern, is_prefix in whitelist_patterns:
-            if (is_prefix and path.startswith(pattern)) or (
-                not is_prefix and path == pattern
-            ):
+            if is_prefix:
+                # 按路径段边界匹配，而不是裸 startswith。``/api/*`` 若用
+                # startswith，当服务挂载在 /api 下时会豁免全部路由——整个 API
+                # 免鉴权。这里要求 ``/api`` 本身或其子路径，而共享前缀的兄弟
+                # 路由（如 /apis）不被豁免。
+                if path == pattern or path.startswith(pattern + "/"):
+                    return  # Whitelist path, allow access
+            elif path == pattern:
                 return  # Whitelist path, allow access
 
         # 2. Validate token first if provided in the request (Ensure 401 error if token is invalid)
@@ -200,18 +206,27 @@ def get_combined_auth_dependency(api_key: Optional[str] = None):
                             logger.warning(f"Token auto-renew failed: {e}")
                 # ========== End of Token Auto-Renewal Logic ==========
 
-                # Accept guest token if no auth is configured
-                if not auth_configured and token_info.get("role") == "guest":
+                # A guest token proves nothing: /auth-status and /login hand
+                # one out to anyone who asks. It is therefore only accepted
+                # when NO protection at all is configured.
+                if not auth_configured and not api_key_configured:
                     return
                 # Accept non-guest token if auth is configured
                 if auth_configured and token_info.get("role") != "guest":
                     return
 
-                # Token validation failed, immediately return 401 error
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Invalid token. Please login again.",
-                )
+                # The WebUI always attaches the guest token it obtained from
+                # /auth-status, so in API-key-only mode a guest token must not
+                # short-circuit to 401: that would reject even a request that
+                # carries a valid X-API-Key, making the key unusable from the
+                # browser. Fall through to API key validation instead. Account
+                # mode has no key to fall back on, so a guest token stays a
+                # refusal there.
+                if not api_key_configured:
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Invalid token. Please login again.",
+                    )
             except HTTPException as e:
                 # If already a 401 error, re-raise it
                 if e.status_code == status.HTTP_401_UNAUTHORIZED:
@@ -223,10 +238,14 @@ def get_combined_auth_dependency(api_key: Optional[str] = None):
             return
 
         # 4. Validate API key if provided and API-Key authentication is configured
+        # Constant-time comparison: a plain ``==`` short-circuits on the first
+        # mismatched byte, leaking how much of a guess was correct.
         if (
             api_key_configured
             and api_key_header_value
-            and api_key_header_value == api_key
+            and hmac.compare_digest(
+                api_key_header_value.encode("utf-8"), api_key.encode("utf-8")
+            )
         ):
             return  # API key validation successful
 

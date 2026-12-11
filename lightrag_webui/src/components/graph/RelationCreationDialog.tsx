@@ -44,6 +44,15 @@ export default function RelationCreationDialog() {
       return
     }
 
+    // A relation needs two different endpoints. The server refuses one whose
+    // endpoints match; checking here spares the request and answers at once.
+    if (sourceEntity.trim() === targetEntity.trim()) {
+      toast.error(t('graphPanel.createRelation.entitiesMustDiffer', {
+        defaultValue: 'Source and target must be different entities'
+      }))
+      return
+    }
+
     setIsSubmitting(true)
     try {
       await createRelation({

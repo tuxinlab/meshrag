@@ -19,6 +19,7 @@ Covered surface:
 """
 
 import asyncio
+import json
 import os
 import shutil
 import sys
@@ -175,6 +176,9 @@ def mock_doc_store():
     )
     store.get_by_id = AsyncMock(return_value=None)
     store.get_doc_by_file_path = AsyncMock(return_value=None)
+    # The by_file_path record carries no ``id`` on the JSON/Redis backends, so the
+    # update handler asks for the id separately. A test that needs a hit stubs both.
+    store.get_doc_id_by_file_path = AsyncMock(return_value=None)
     rag.doc_status = store
     rag.ainsert = AsyncMock(return_value={"status": "success"})
     rag.aget_docs_by_track_id = AsyncMock(return_value={"doc-1": _make_doc()})
@@ -246,6 +250,19 @@ def test_kb_delete_partial_success_returns_207(server_client, monkeypatch):
     body = resp.json()
     assert body["status"] == "partial_success"
     assert body["storage_results"]["graph"] == "error"
+
+
+@pytest.mark.offline
+def test_kb_delete_unknown_returns_404(server_client, monkeypatch):
+    # A typo must surface as "not found", not as a successful deletion.
+    monkeypatch.setattr(
+        MOCK_MANAGER,
+        "delete_knowledge_base",
+        AsyncMock(return_value={"status": "not_found", "message": "does not exist"}),
+    )
+    resp = server_client.delete("/knowledge_bases/kb_missing")
+    assert resp.status_code == 404
+    assert resp.json()["status"] == "not_found"
 
 
 @pytest.mark.offline
@@ -1175,8 +1192,9 @@ def test_document_update_success(server_client, mock_doc_store):
         __getattr__ = dict.__getitem__
 
     mock_doc_store.get_doc_by_file_path = AsyncMock(
-        return_value=_AttrDict(id="doc-9", status=DocStatus.PROCESSED)
+        return_value=_AttrDict(status=DocStatus.PROCESSED)
     )
+    mock_doc_store.get_doc_id_by_file_path = AsyncMock(return_value="doc-9")
     rag.full_docs = MagicMock()
     rag.full_docs.get_by_id = AsyncMock(return_value={"content": "old content"})
     from lightrag.base import DeletionResult
@@ -1200,6 +1218,151 @@ def test_document_update_success(server_client, mock_doc_store):
 
 
 @pytest.mark.offline
+def test_document_update_refused_while_the_pipeline_is_busy(
+    server_client, mock_doc_store, monkeypatch
+):
+    """A busy pipeline would silently drop the update.
+
+    The update is delete-then-insert, and that delete needs the pipeline for
+    itself. While another job holds it, ``adelete_by_doc_id`` answers
+    ``not_allowed``; the endpoint had already replied "success", so the new
+    text was lost with only a log line behind it.
+    """
+    from lightrag.api.routers import document_routes
+
+    rag = _mock_rag()
+    mock_doc_store.get_doc_by_file_path = AsyncMock(
+        return_value={"status": "processed"}
+    )
+    mock_doc_store.get_doc_id_by_file_path = AsyncMock(return_value="doc-9")
+    rag.full_docs = MagicMock()
+    rag.full_docs.get_by_id = AsyncMock(return_value={"content": "old content"})
+
+    monkeypatch.setattr(
+        document_routes, "_pipeline_is_busy", AsyncMock(return_value=True)
+    )
+    # The instance is shared by the whole module, so count deltas rather than
+    # asserting a clean history.
+    calls_before = rag.adelete_by_doc_id.call_count
+
+    resp = server_client.put(
+        "/documents/text/update?kb_id=default",
+        json={"text": "new content", "file_source": "note.txt"},
+    )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "busy", body
+    assert "pipeline" in body["message"].lower()
+    # Nothing was queued: no delete was attempted behind the refusal.
+    assert rag.adelete_by_doc_id.call_count == calls_before
+
+
+@pytest.mark.offline
+def test_document_batch_update_marks_busy_items_as_failed(
+    server_client, mock_doc_store, monkeypatch
+):
+    from lightrag.api.routers import document_routes
+
+    rag = _mock_rag()
+    mock_doc_store.get_doc_by_file_path = AsyncMock(
+        return_value={"status": "processed"}
+    )
+    mock_doc_store.get_doc_id_by_file_path = AsyncMock(return_value="doc-9")
+    rag.full_docs = MagicMock()
+    rag.full_docs.get_by_id = AsyncMock(return_value={"content": "old content"})
+
+    monkeypatch.setattr(
+        document_routes, "_pipeline_is_busy", AsyncMock(return_value=True)
+    )
+    calls_before = rag.adelete_by_doc_id.call_count
+
+    resp = server_client.put(
+        "/documents/texts/update?kb_id=default",
+        json={"items": [{"text": "new content", "file_source": "note.txt"}]},
+    )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["updated_count"] == 0, body
+    assert body["details"][0]["status"] == "fail"
+    assert "pipeline" in body["details"][0]["message"].lower()
+    assert rag.adelete_by_doc_id.call_count == calls_before
+
+
+@pytest.mark.offline
+def test_insert_text_overwrite_is_refused_while_the_pipeline_is_busy(
+    server_client, mock_doc_store, monkeypatch
+):
+    """Overwriting during ingestion used to duplicate the document.
+
+    The overwrite path deletes the old row before enqueueing the new text.
+    ``adelete_by_doc_id`` answers ``not_allowed`` (without raising) while a job
+    holds the pipeline, so execution fell straight through to the enqueue and
+    the knowledge base ended up with two rows sharing one file_path.
+    """
+    from lightrag.api.routers import document_routes
+
+    rag = _mock_rag()
+    mock_doc_store.get_doc_by_file_path = AsyncMock(
+        return_value={"status": "processed", "track_id": "t-1"}
+    )
+    mock_doc_store.get_doc_id_by_file_path = AsyncMock(return_value="doc-9")
+    rag.full_docs = MagicMock()
+    rag.full_docs.get_by_id = AsyncMock(return_value={"content": "old content"})
+
+    monkeypatch.setattr(
+        document_routes, "_pipeline_is_busy", AsyncMock(return_value=True)
+    )
+    calls_before = rag.apipeline_enqueue_documents.call_count
+
+    resp = server_client.post(
+        "/documents/text?kb_id=default&overwrite=true",
+        json={"text": "replacement text", "file_source": "note.txt"},
+    )
+
+    assert resp.status_code == 409, resp.text
+    assert "pipeline" in resp.json()["detail"].lower()
+    # Nothing was enqueued: the duplicate cannot be created.
+    assert rag.apipeline_enqueue_documents.call_count == calls_before
+
+
+@pytest.mark.offline
+def test_insert_text_overwrite_aborts_when_the_delete_is_refused(
+    server_client, mock_doc_store, monkeypatch
+):
+    """A refused delete must abort instead of enqueueing a second copy."""
+    from lightrag.api.routers import document_routes
+    from lightrag.base import DeletionResult
+
+    rag = _mock_rag()
+    mock_doc_store.get_doc_by_file_path = AsyncMock(
+        return_value={"status": "processed", "track_id": "t-1"}
+    )
+    mock_doc_store.get_doc_id_by_file_path = AsyncMock(return_value="doc-9")
+    rag.full_docs = MagicMock()
+    rag.full_docs.get_by_id = AsyncMock(return_value={"content": "old content"})
+    rag.adelete_by_doc_id = AsyncMock(
+        return_value=DeletionResult(
+            status="not_allowed", doc_id="doc-9", message="job is not a deletion job"
+        )
+    )
+
+    monkeypatch.setattr(
+        document_routes, "_pipeline_is_busy", AsyncMock(return_value=False)
+    )
+    calls_before = rag.apipeline_enqueue_documents.call_count
+
+    resp = server_client.post(
+        "/documents/text?kb_id=default&overwrite=true",
+        json={"text": "replacement text", "file_source": "note.txt"},
+    )
+
+    assert resp.status_code == 409, resp.text
+    assert rag.apipeline_enqueue_documents.call_count == calls_before
+
+
+@pytest.mark.offline
 def test_document_update_not_found(server_client, mock_doc_store):
     resp = server_client.put(
         "/documents/text/update?kb_id=default",
@@ -1213,8 +1376,9 @@ def test_document_update_not_found(server_client, mock_doc_store):
 def test_document_update_unchanged(server_client, mock_doc_store):
     rag = _mock_rag()
     mock_doc_store.get_doc_by_file_path = AsyncMock(
-        return_value={"id": "doc-9", "status": "processed"}
+        return_value={"status": "processed"}
     )
+    mock_doc_store.get_doc_id_by_file_path = AsyncMock(return_value="doc-9")
     rag.full_docs = MagicMock()
     rag.full_docs.get_by_id = AsyncMock(return_value={"content": "same text"})
 
@@ -1323,3 +1487,178 @@ def test_manager_known_kb_semantics(server_client):
     assert MOCK_MANAGER.has_knowledge_base("default") is True
     assert MOCK_MANAGER.has_knowledge_base("ghost_kb") is False
     assert asyncio.run(MOCK_MANAGER.get_rag_or_none("ghost_kb")) is None
+
+
+@pytest.mark.offline
+def test_graph_write_busy_returns_503_with_retry_after(server_client):
+    """An admin write that gave up waiting for ingestion must be retryable.
+
+    The mutation never ran, so a 500 would tell the client its request was
+    wrong when the correct action is to try again once the pipeline is idle.
+    """
+    from lightrag.exceptions import GraphWriteBusyError
+
+    rag = _mock_rag()
+    rag.acreate_entity = AsyncMock(
+        side_effect=GraphWriteBusyError("graph is busy with ingestion")
+    )
+
+    resp = server_client.post(
+        "/graph/entity/create",
+        json={
+            "kb_id": "default",
+            "entity_name": "Busy",
+            "entity_data": {"description": "d", "entity_type": "T"},
+        },
+    )
+    assert resp.status_code == 503, resp.text
+    assert resp.headers.get("retry-after")
+    detail = resp.json()["detail"]
+    assert "did not run" in detail
+    assert "busy" in detail.lower()
+
+
+@pytest.mark.offline
+def test_relation_between_an_entity_and_itself_is_a_400(server_client):
+    """A self-loop is a client error, and must not hang the request.
+
+    The relation lock is keyed on both endpoints; with them equal the server
+    used to wait forever on a lock it already held, while keeping the admin
+    write gate -- every later graph write and the ingestion of that knowledge
+    base then hung until restart. The route test pins the refusal the client
+    sees; the deadlock itself is covered on a real instance in
+    tests/test_storage_correctness.py.
+    """
+    from lightrag.utils_graph import _reject_self_loop_relation
+
+    rag = _mock_rag()
+
+    async def _create_relation(source_entity, target_entity, relation_data):
+        # LightRAG.acreate_relation delegates to this helper, whose input
+        # check runs before any lock is taken.
+        _reject_self_loop_relation(source_entity, target_entity, operation="create")
+        raise AssertionError("the request must be refused before anything is written")
+
+    rag.acreate_relation = AsyncMock(side_effect=_create_relation)
+
+    resp = server_client.post(
+        "/graph/relation/create",
+        json={
+            "kb_id": "default",
+            "source_entity": "Tesla",
+            "target_entity": "Tesla",
+            "relation_data": {"description": "d", "keywords": "k"},
+        },
+    )
+    assert resp.status_code == 400, resp.text
+    assert "self-loop" in resp.json()["detail"]
+    assert "different entities" in resp.json()["detail"]
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize(
+    "payload,fragment",
+    [
+        ({"query": "a", "mode": "mix"}, "too short"),
+        ({"query": "架", "mode": "local"}, "too short"),
+        ({"query": "   ", "mode": "bypass"}, "must not be empty"),
+        ({"query": "  \t\n", "mode": "naive"}, "must not be empty"),
+    ],
+)
+def test_query_validation_refusal_reaches_the_client_as_422(
+    server_client, payload, fragment
+):
+    """A validator that raises must reach the client as the refusal it is.
+
+    The query validators raise ValueError subclasses, and pydantic stores the
+    exception object itself in ``ctx.error``. The handler used to hand
+    ``exc.errors()`` straight to JSONResponse, which raised TypeError — so the
+    client got "500 Internal Server Error", and the WebUI displayed exactly
+    that, instead of why the query was refused. Model-level tests cannot see
+    this: the ValidationError is raised correctly; only the response is wrong.
+    """
+    resp = server_client.post("/query", json=payload)
+    assert resp.status_code == 422, resp.text
+    rendered = json.dumps(resp.json()["detail"], ensure_ascii=False).lower()
+    assert fragment in rendered, rendered
+
+
+@pytest.mark.offline
+def test_query_data_validation_refusal_keeps_its_envelope(server_client):
+    """/query/data answers validation errors in its own status envelope."""
+    resp = server_client.post("/query/data", json={"query": "a", "mode": "mix"})
+    assert resp.status_code == 400, resp.text
+    body = resp.json()
+    assert body["status"] == "failure"
+    assert "too short" in body["message"]
+    assert body["data"] == {} and body["metadata"] == {}
+
+
+@pytest.mark.offline
+def test_ordinary_validation_errors_stay_a_list(server_client):
+    """The encoder must not change the shape of an ordinary missing-field error."""
+    resp = server_client.post("/query", json={"mode": "mix"})
+    assert resp.status_code == 422, resp.text
+    detail = resp.json()["detail"]
+    assert isinstance(detail, list) and detail[0]["loc"][-1] == "query"
+
+
+@pytest.mark.offline
+def test_kb_delete_while_busy_returns_409_with_retry_after(server_client, monkeypatch):
+    """Nothing was deleted, so the answer has to invite a retry."""
+    monkeypatch.setattr(
+        MOCK_MANAGER,
+        "delete_knowledge_base",
+        AsyncMock(
+            return_value={
+                "status": "busy",
+                "message": "Knowledge base 'kb' is processing documents",
+            }
+        ),
+    )
+    resp = server_client.delete("/knowledge_bases/kb")
+    assert resp.status_code == 409, resp.text
+    assert resp.headers.get("retry-after")
+    assert resp.json()["status"] == "busy"
+
+
+@pytest.mark.offline
+def test_query_response_keeps_the_knowledge_base_of_each_reference(server_client):
+    """A citation must say which knowledge base the file came from.
+
+    ``ReferenceItem`` had no ``kb_id`` field, so pydantic dropped the value
+    ``/query/data`` carries. With two bases that hold a file of the same name
+    (or just to tell sources apart) the client could not attribute a citation.
+    """
+    from lightrag.api.routers.query_routes import ReferenceItem
+
+    item = ReferenceItem(
+        reference_id="1", file_path="运维手册.txt", kb_id="finance", content=None
+    )
+    assert item.kb_id == "finance"
+    # Default stays optional: external sources and older callers omit it.
+    assert ReferenceItem(reference_id="2", file_path="x.txt").kb_id is None
+
+    # And it survives serialization into a response body.
+    rag = _mock_rag()
+    rag.aquery_llm = AsyncMock(
+        return_value={
+            "llm_response": {"content": "答案", "is_streaming": False},
+            "data": {
+                "references": [
+                    {
+                        "reference_id": "1",
+                        "file_path": "运维手册.txt",
+                        "kb_id": "finance",
+                    }
+                ]
+            },
+            "metadata": {},
+        }
+    )
+    resp = server_client.post(
+        "/query", json={"query": "运维手册是哪一份？", "mode": "mix", "stream": False}
+    )
+    assert resp.status_code == 200, resp.text
+    refs = resp.json()["references"]
+    assert refs and refs[0]["kb_id"] == "finance", refs

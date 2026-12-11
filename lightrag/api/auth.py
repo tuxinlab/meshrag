@@ -21,9 +21,32 @@ class TokenPayload(BaseModel):
 
 
 class AuthHandler:
+    # Algorithms this server will mint or accept. An allow-list rather than a
+    # pass-through of JWT_ALGORITHM: with ``algorithms=[self.algorithm]`` a
+    # deployment setting JWT_ALGORITHM=none accepts an unsigned token that any
+    # client can forge (JWT algorithm confusion, GHSA-8ffj-4hx4-9pgf).
+    ALLOWED_JWT_ALGORITHMS = frozenset(
+        {
+            "HS256",
+            "HS384",
+            "HS512",
+            "RS256",
+            "RS384",
+            "RS512",
+            "ES256",
+            "ES384",
+            "ES512",
+        }
+    )
+
     def __init__(self):
         self.secret = global_args.token_secret
         self.algorithm = global_args.jwt_algorithm
+        if self.algorithm not in self.ALLOWED_JWT_ALGORITHMS:
+            raise ValueError(
+                f"Unsupported JWT_ALGORITHM {self.algorithm!r}. Allowed values: "
+                f"{', '.join(sorted(self.ALLOWED_JWT_ALGORITHMS))}"
+            )
         self.expire_hours = global_args.token_expire_hours
         self.guest_expire_hours = global_args.guest_token_expire_hours
         self.accounts = {}
@@ -84,7 +107,15 @@ class AuthHandler:
             HTTPException: If token is invalid or expired
         """
         try:
-            payload = jwt.decode(token, self.secret, algorithms=[self.algorithm])
+            # The allow-list is enforced here too, so a token whose header says
+            # alg=none (or any algorithm this server never mints) is rejected
+            # rather than trusted because it matches the configured name.
+            payload = jwt.decode(
+                token,
+                self.secret,
+                algorithms=sorted(self.ALLOWED_JWT_ALGORITHMS),
+                options={"require": ["exp", "sub"]},
+            )
             expire_timestamp = payload["exp"]
             expire_time = datetime.utcfromtimestamp(expire_timestamp)
 

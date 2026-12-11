@@ -10,7 +10,6 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
-from tenacity import RetryError
 
 
 class _MockResponseCtx:
@@ -111,7 +110,10 @@ class TestRerankTimeoutAndRetry:
             "lightrag.rerank.aiohttp.ClientSession",
             return_value=_MockSessionCtx(session),
         ):
-            with pytest.raises(RetryError):
+            # reraise=True: the caller sees the underlying transport error, not
+            # a tenacity RetryError, so a failure is diagnosable at the call
+            # site. The retry budget is still 2 attempts.
+            with pytest.raises(aiohttp.ClientError):
                 await generic_rerank_api(
                     query="q",
                     documents=["d"],

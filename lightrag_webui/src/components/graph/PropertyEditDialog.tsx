@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   Dialog,
@@ -37,14 +37,32 @@ const PropertyEditDialog = ({
   const { t } = useTranslation()
   const [value, setValue] = useState('')
   const [allowMerge, setAllowMerge] = useState(false)
+  // Whether the user has typed since the dialog opened. Once they have, a late
+  // `initialValue` change (a graph refresh landing mid-edit) must not overwrite
+  // what they are writing.
+  const [edited, setEdited] = useState(false)
 
-  // Initialize value when dialog opens
-  useEffect(() => {
-    if (isOpen) {
-      setValue(initialValue)
-      setAllowMerge(false)
-    }
-  }, [isOpen, initialValue])
+  // Seed the field when the dialog opens. Adjusted during render by comparing
+  // the previous props, not in an effect: an effect renders the empty value
+  // first and the real one on the next pass, which is a visible flash plus an
+  // extra render on every open.
+  const [seed, setSeed] = useState({ isOpen, initialValue })
+  if (isOpen && !seed.isOpen) {
+    // A fresh open always reseeds, discarding any previous edit.
+    setSeed({ isOpen, initialValue })
+    setValue(initialValue)
+    setAllowMerge(false)
+    setEdited(false)
+  } else if (isOpen && seed.initialValue !== initialValue && !edited) {
+    // The underlying value changed while the dialog was open and untouched, so
+    // follow it — that is what "initial" means. Once edited, the user's text
+    // wins.
+    setSeed({ isOpen, initialValue })
+    setValue(initialValue)
+    setAllowMerge(false)
+  } else if (seed.isOpen !== isOpen) {
+    setSeed({ isOpen, initialValue })
+  }
 
   // Get translated property name
   const getPropertyNameTranslation = (name: string) => {
@@ -123,7 +141,10 @@ const PropertyEditDialog = ({
             return propertyName === 'description' ? (
               <textarea
                 value={value}
-                onChange={(e) => setValue(e.target.value)}
+                onChange={(e) => {
+                  setEdited(true)
+                  setValue(e.target.value)
+                }}
                 className={`border-input focus-visible:ring-ring flex w-full rounded-md border bg-transparent px-3 py-2 text-sm shadow-sm transition-colors focus-visible:ring-1 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 ${config.className}`}
                 style={config.style}
                 disabled={isSubmitting}
@@ -131,7 +152,10 @@ const PropertyEditDialog = ({
             ) : (
               <textarea
                 value={value}
-                onChange={(e) => setValue(e.target.value)}
+                onChange={(e) => {
+                  setEdited(true)
+                  setValue(e.target.value)
+                }}
                 rows={config.rows}
                 className={`border-input focus-visible:ring-ring flex w-full rounded-md border bg-transparent px-3 py-2 text-sm shadow-sm transition-colors focus-visible:ring-1 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 ${config.className}`}
                 disabled={isSubmitting}

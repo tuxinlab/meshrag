@@ -6,6 +6,7 @@ meta.json has more rows than the Faiss index (e.g., after a crash
 during save), and that delete/upsert operations don't crash.
 """
 
+import asyncio
 import json
 import os
 import tempfile
@@ -161,3 +162,95 @@ class TestFaissMetaInconsistency:
             with open(meta_file, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
             assert loaded == serializable_dict
+
+
+@pytest.mark.offline
+class TestFaissVectorSpaceMarker:
+    """A FAISS index must record the embedding model that built it.
+
+    Its two files carry no model information in their NAMES, so a same-dimension
+    model change used to share the index silently -- the exact case
+    ``lightrag.kg.vector_space`` exists for. The marker rides in the metadata
+    file and must never turn into a vector row.
+    """
+
+    @staticmethod
+    def _config(tmp_dir, dim=4):
+        return {"working_dir": tmp_dir, "embedding_batch_num": 4}
+
+    @staticmethod
+    def _embedding(dim, model):
+        from lightrag.utils import EmbeddingFunc
+
+        async def _embed(texts, **_):
+            return np.ones((len(texts), dim), dtype=np.float32)
+
+        return EmbeddingFunc(
+            embedding_dim=dim, max_token_size=8192, func=_embed, model_name=model
+        )
+
+    def test_marker_is_written_and_enforced(self):
+        from lightrag.kg.faiss_impl import FaissVectorDBStorage
+        from lightrag.kg.vector_space import VectorSpaceMismatchError
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cfg = self._config(tmp_dir)
+
+            async def run():
+                storage = FaissVectorDBStorage(
+                    namespace="entities",
+                    global_config=cfg,
+                    embedding_func=self._embedding(4, "model-A"),
+                    workspace="w",
+                )
+                await storage.initialize()
+                await storage.upsert(
+                    {
+                        "e1": {
+                            "content": "first",
+                            "__id__": "e1",
+                            "entity_name": "E1",
+                        }
+                    }
+                )
+                assert await storage.index_done_callback() is True
+                await storage.finalize()
+
+            asyncio.run(run())
+
+            meta_file = os.path.join(
+                tmp_dir, "w", "faiss_index_entities.index.meta.json"
+            )
+            with open(meta_file, encoding="utf-8") as f:
+                meta = json.load(f)
+            assert meta["lightrag_embedding_model"] == "model-A"
+            assert meta["lightrag_embedding_dim"] == 4
+
+            # A same-dimension index from another model is refused at open.
+            with pytest.raises(VectorSpaceMismatchError) as exc:
+                FaissVectorDBStorage(
+                    namespace="entities",
+                    global_config=cfg,
+                    embedding_func=self._embedding(4, "model-B"),
+                    workspace="w",
+                )
+            assert "model-A" in str(exc.value) and "model-B" in str(exc.value)
+
+            # And the marker keys never become vectors / metadata rows.
+            async def reload():
+                storage = FaissVectorDBStorage(
+                    namespace="entities",
+                    global_config=cfg,
+                    embedding_func=self._embedding(4, "model-A"),
+                    workspace="w",
+                )
+                await storage.initialize()
+                try:
+                    assert await storage.get_by_id("e1") is not None
+                    assert set(storage._id_to_meta) == {0}
+                    database = await storage.get_by_id("e1")
+                    assert database["__id__"] == "e1"
+                finally:
+                    await storage.finalize()
+
+            asyncio.run(reload())

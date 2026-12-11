@@ -385,6 +385,26 @@ class TestRAGManagerLRU:
         assert "orphan_kb" not in manager._known_kbs
 
     @pytest.mark.asyncio
+    async def test_delete_unknown_kb_reports_not_found(self):
+        """A typo must not be reported as a successful deletion.
+
+        The temporary-instance path happily drops the storages of a directory
+        that never existed and answers "deleted successfully", so a caller who
+        mistyped a kb id believes the base is gone when it never existed.
+        """
+        from lightrag.api.rag_manager import RAGManager
+
+        factory = MagicMock()
+        manager = RAGManager(rag_factory=factory)
+
+        result = await manager.delete_knowledge_base("never_existed", drop_storage=True)
+
+        assert result["status"] == "not_found"
+        assert "never_existed" in result["message"]
+        # No throwaway instance was built for a base that does not exist.
+        factory.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_delete_kb_not_in_memory_with_drop_creates_temp_instance(self):
         """KB 不在内存 + drop_storage=True 必须创建临时实例并清理存储。
 
@@ -1511,6 +1531,9 @@ class TestMultiKbQueryPaths:
         )
         assert result["status"] == "success"
         assert "ghost_kb" not in manager.list_knowledge_bases()
+        # The caller must be able to see that a base it asked for was skipped,
+        # otherwise the answer reads as if ghost_kb had been consulted.
+        assert result["metadata"]["unknown_kb_ids"] == ["ghost_kb"]
 
     @pytest.mark.asyncio
     async def test_multi_kb_query_single_local_kb(
@@ -1537,6 +1560,86 @@ class TestMultiKbQueryPaths:
 
         assert result["status"] == "success"
         mock_rag.aquery_llm.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_multi_kb_query_failure_reports_the_reason(
+        self, mock_query_param, mock_rag_factory
+    ):
+        """A failed query must not be re-raised as a bare "Query failed"."""
+        from lightrag.api.rag_manager import RAGManager
+
+        manager = RAGManager(rag_factory=lambda kb_id: mock_rag_factory())
+
+        mock_rag = MagicMock()
+        mock_rag.aquery_llm = AsyncMock(
+            return_value={
+                "status": "failure",
+                "message": "Query failed: connection reset by peer",
+                "llm_response": {"content": None, "is_streaming": False},
+            }
+        )
+        manager._instances["kb1"] = mock_rag
+
+        with pytest.raises(Exception) as excinfo:
+            await manager.multi_kb_query("query", ["kb1"], mock_query_param)
+        assert "connection reset" in str(excinfo.value)
+
+    @pytest.mark.asyncio
+    async def test_multi_kb_query_failure_without_a_message_still_explains_itself(
+        self, mock_query_param, mock_rag_factory
+    ):
+        """An empty message must not become "Query failed: " with nothing after it."""
+        from lightrag.api.rag_manager import RAGManager
+
+        manager = RAGManager(rag_factory=lambda kb_id: mock_rag_factory())
+
+        mock_rag = MagicMock()
+        mock_rag.aquery_llm = AsyncMock(
+            return_value={
+                "status": "failure",
+                "message": "",
+                "llm_response": {"content": None, "is_streaming": False},
+            }
+        )
+        manager._instances["kb1"] = mock_rag
+
+        with pytest.raises(Exception) as excinfo:
+            await manager.multi_kb_query("query", ["kb1"], mock_query_param)
+        text = str(excinfo.value).strip()
+        assert text and text != "Query failed"
+
+    @pytest.mark.asyncio
+    async def test_multi_kb_query_reports_a_base_deleted_mid_query(
+        self, mock_query_param, mock_rag_factory
+    ):
+        """A base dropped while the query ran is a conflict, not a fault.
+
+        Deleting a knowledge base tears down its shared namespaces; an
+        in-flight query still writing the response cache then raises
+        "Namespace ... not found in update flags". That surfaced as a 500.
+        """
+        from lightrag.api.rag_manager import (
+            KnowledgeBaseDeletedDuringOperation,
+            RAGManager,
+        )
+
+        manager = RAGManager(rag_factory=lambda kb_id: mock_rag_factory())
+        mock_rag = MagicMock()
+        mock_rag.aquery_llm = AsyncMock(
+            return_value={
+                "status": "failure",
+                "message": (
+                    "Query failed: Namespace race_kb:llm_response_cache "
+                    "not found in update flags"
+                ),
+                "metadata": {"failure_reason": "exception", "error_type": "ValueError"},
+                "llm_response": {"content": None, "is_streaming": False},
+            }
+        )
+        manager._instances["kb1"] = mock_rag
+
+        with pytest.raises(KnowledgeBaseDeletedDuringOperation):
+            await manager.multi_kb_query("query", ["kb1"], mock_query_param)
 
     @pytest.mark.asyncio
     async def test_multi_kb_query_only_external_rag_single(
@@ -1724,3 +1827,60 @@ class TestKBStats:
         )
 
         assert RAGManager._count_graphml_nodes(str(graph_file)) == 2
+
+
+@pytest.mark.offline
+class TestDeleteBusyKnowledgeBase:
+    """A knowledge base that is ingesting must not be deleted underneath it.
+
+    Deleting drops the storages the live pipeline is writing into, and
+    finalizing the instance empties the namespace dict the pipeline holds, so
+    its next commit writes a file missing everything it had loaded.
+    """
+
+    @pytest.mark.asyncio
+    async def test_delete_refuses_while_the_pipeline_is_busy(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from lightrag.api.rag_manager import RAGManager
+
+        mock_rag = MagicMock()
+        mock_rag.workspace = "kb1"
+        mock_rag.finalize_storages = AsyncMock()
+        mock_rag.drop_storages = AsyncMock()
+
+        manager = RAGManager(rag_factory=lambda kb_id: mock_rag)
+        manager._instances["kb1"] = mock_rag
+        manager._known_kbs.add("kb1")
+        manager._pipeline_busy = lambda kb_id, rag: True
+
+        result = await manager.delete_knowledge_base("kb1", drop_storage=True)
+
+        assert result["status"] == "busy"
+        assert "wait" in result["message"].lower()
+        mock_rag.drop_storages.assert_not_awaited()
+        assert "kb1" in manager._instances
+        assert "kb1" in manager._known_kbs
+
+    @pytest.mark.asyncio
+    async def test_delete_proceeds_once_the_pipeline_is_idle(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from lightrag.api.rag_manager import RAGManager
+
+        mock_rag = MagicMock()
+        mock_rag.workspace = "kb1"
+        mock_rag.finalize_storages = AsyncMock()
+        mock_rag.drop_storages = AsyncMock(
+            return_value={"succeeded": ["all"], "failed": []}
+        )
+
+        manager = RAGManager(rag_factory=lambda kb_id: mock_rag)
+        manager._instances["kb1"] = mock_rag
+        manager._known_kbs.add("kb1")
+        manager._pipeline_busy = lambda kb_id, rag: False
+
+        result = await manager.delete_knowledge_base("kb1", drop_storage=True)
+
+        assert result["status"] == "success"
+        assert "kb1" not in manager._instances

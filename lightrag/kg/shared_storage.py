@@ -83,6 +83,11 @@ _default_workspace: Optional[str] = None
 _shared_dicts: Optional[Dict[str, Any]] = None
 _init_flags: Optional[Dict[str, bool]] = None  # namespace -> initialized
 _update_flags: Optional[Dict[str, bool]] = None  # namespace -> updated
+# namespace -> number of live instances holding a load claim. A namespace is
+# released (flag popped, shared dict emptied in place) when this reaches zero,
+# so a knowledge base evicted from the instance cache does not leave its state
+# resident forever.
+_init_holders: Optional[Dict[str, int]] = None
 
 # locks for mutex access
 _internal_lock: Optional[LockType] = None
@@ -826,8 +831,11 @@ class _KeyedLockContext:
         self._namespace = namespace
 
         # The sorting is critical to ensure proper lock and release order
-        # to avoid deadlocks
-        self._keys = sorted(keys)
+        # to avoid deadlocks. De-duplicating matters for the same reason: a
+        # caller that passes the same key twice (a relation whose endpoints
+        # are equal) would otherwise wait forever on the second acquisition
+        # of a lock it already holds.
+        self._keys = sorted(set(keys))
         self._enable_logging = (
             enable_logging
             if enable_logging is not None
@@ -1203,6 +1211,7 @@ def initialize_share_data(workers: int = 1):
         _data_init_lock, \
         _shared_dicts, \
         _init_flags, \
+        _init_holders, \
         _initialized, \
         _update_flags, \
         _async_locks, \
@@ -1231,6 +1240,7 @@ def initialize_share_data(workers: int = 1):
         _shared_dicts = _manager.dict()
         _init_flags = _manager.dict()
         _update_flags = _manager.dict()
+        _init_holders = _manager.dict()
 
         _storage_keyed_lock = KeyedUnifiedLock()
 
@@ -1251,6 +1261,7 @@ def initialize_share_data(workers: int = 1):
         _shared_dicts = {}
         _init_flags = {}
         _update_flags = {}
+        _init_holders = {}
         _async_locks = None  # No need for async locks in single process mode
 
         _storage_keyed_lock = KeyedUnifiedLock()
@@ -1345,6 +1356,60 @@ async def get_update_flag(namespace: str, workspace: str | None = None):
         return new_update_flag
 
 
+async def release_update_flag(
+    namespace: str, update_flag, workspace: str | None = None
+) -> None:
+    """Unregister the update flag ``get_update_flag`` handed to one instance.
+
+    The counterpart a storage owes when it is done with a namespace, whether
+    by ``finalize()`` or because its ``initialize()`` failed. The list is only
+    ever appended to otherwise, so a server that keeps opening and evicting
+    knowledge bases grew it for the life of the process.
+
+    Removes exactly the caller's own flag and nothing else: an instance that
+    is still between ``get_update_flag`` and its first commit owns the others,
+    and dropping the whole list would make that commit fail with "namespace
+    not found in update flags".
+    """
+    global _update_flags
+    if _update_flags is None or update_flag is None:
+        return
+
+    final_namespace = get_final_namespace(namespace, workspace)
+
+    async with get_internal_lock():
+        flags = _update_flags.get(final_namespace)
+        if not flags:
+            return
+        kept = [flag for flag in flags if flag is not update_flag]
+        if len(kept) == len(flags):
+            # Not registered, or the flags are process-manager proxies, which
+            # are a fresh object on every access and so never match by
+            # identity. Nothing to do in either case.
+            return
+        if kept:
+            # In place, so anything still referring to the list sees the same
+            # object (in multiprocess mode that list lives in the manager).
+            flags[:] = kept
+        else:
+            _update_flags.pop(final_namespace, None)
+
+
+async def release_namespace_hold(
+    namespace: str, update_flag, workspace: str | None = None
+) -> None:
+    """Give up one namespace hold together with the caller's update flag.
+
+    What a file-backed storage owes when it stops using a namespace, both
+    when it is finalized and when its ``initialize()`` fails after
+    :func:`try_initialize_namespace` already counted it in: the caller owns
+    exactly one of each by then, and an instance that is being discarded
+    never reaches ``finalize()``.
+    """
+    await release_update_flag(namespace, update_flag, workspace)
+    await leave_namespace_init(namespace, workspace)
+
+
 async def set_all_update_flags(namespace: str, workspace: str | None = None):
     """Set all update flag of namespace indicating all workers need to reload data from files"""
     global _update_flags
@@ -1424,8 +1489,12 @@ async def try_initialize_namespace(
     """
     Returns True if the current worker(process) gets initialization permission for loading data later.
     The worker does not get the permission is prohibited to load data from files.
+
+    Each successful call also takes one hold on the namespace; the matching
+    :func:`leave_namespace_init` releases it. The hold count is what lets a
+    namespace be torn down when the last instance using it finalizes.
     """
-    global _init_flags, _manager
+    global _init_flags, _init_holders
 
     if _init_flags is None:
         raise ValueError("Try to create nanmespace before Shared-Data is initialized")
@@ -1433,6 +1502,9 @@ async def try_initialize_namespace(
     final_namespace = get_final_namespace(namespace, workspace)
 
     async with get_internal_lock():
+        holders = _init_holders
+        if holders is not None:
+            holders[final_namespace] = holders.get(final_namespace, 0) + 1
         if final_namespace not in _init_flags:
             _init_flags[final_namespace] = True
             direct_log(
@@ -1444,6 +1516,51 @@ async def try_initialize_namespace(
         )
 
     return False
+
+
+async def leave_namespace_init(namespace: str, workspace: str | None = None) -> bool:
+    """Give up one hold on ``(namespace, workspace)``; release it at zero.
+
+    The counterpart of a successful :func:`try_initialize_namespace`, called
+    from a storage's ``finalize()``. Releasing drops the load flag AND empties
+    the shared dict, and the two must go together: the flag says the namespace
+    carries a file's contents, so clearing one without the other leaves the
+    next instance either re-reading into rows that are already there or
+    trusting rows nobody loaded.
+
+    Emptied IN PLACE rather than dropped, because ``get_namespace_data`` caches
+    the dict object per process and documents it as stable; replacing it would
+    strand every cached reference on an orphan.
+
+    Returns True if this call released the namespace. Safe to call without a
+    hold and after the shared data is gone, so a teardown path may call it
+    unconditionally.
+    """
+    global _init_flags, _init_holders
+
+    if _init_flags is None or _init_holders is None:
+        return False
+
+    final_namespace = get_final_namespace(namespace, workspace)
+
+    async with get_internal_lock():
+        remaining = _init_holders.get(final_namespace, 0) - 1
+        if remaining > 0:
+            _init_holders[final_namespace] = remaining
+            return False
+        _init_holders.pop(final_namespace, None)
+        if _init_flags.pop(final_namespace, None) is None:
+            return False
+        if _shared_dicts is not None:
+            namespace_data = _shared_dicts.get(final_namespace)
+            if namespace_data is not None:
+                namespace_data.clear()
+
+    direct_log(
+        f"Process {os.getpid()} released the last hold on storage namespace: "
+        f"[{final_namespace}]"
+    )
+    return True
 
 
 async def get_namespace_data(
@@ -1604,6 +1721,7 @@ def finalize_share_data():
         _data_init_lock, \
         _shared_dicts, \
         _init_flags, \
+        _init_holders, \
         _initialized, \
         _update_flags, \
         _async_locks, \
@@ -1666,6 +1784,7 @@ def finalize_share_data():
     _is_multiprocess = None
     _shared_dicts = None
     _init_flags = None
+    _init_holders = None
     _internal_lock = None
     _data_init_lock = None
     _update_flags = None

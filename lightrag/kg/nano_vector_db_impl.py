@@ -10,6 +10,7 @@ import time
 from lightrag.utils import (
     logger,
     compute_mdhash_id,
+    load_json,
 )
 
 from lightrag.base import BaseVectorStorage
@@ -17,6 +18,7 @@ from nano_vectordb import NanoVectorDB
 from .shared_storage import (
     get_namespace_lock,
     get_update_flag,
+    release_update_flag,
     set_all_update_flags,
 )
 
@@ -58,10 +60,66 @@ class NanoVectorDBStorage(BaseVectorStorage):
 
         self._max_batch_size = self.global_config["embedding_batch_num"]
 
+        # A single file carries no model information in its NAME, so two models
+        # with the same dimension would silently share this container. Record
+        # the model in the file and refuse a container built by another one.
+        #
+        # This runs BEFORE the NanoVectorDB constructor: that constructor only
+        # asserts on the dimension (a bare AssertionError), so a model change at
+        # the same dimension would pass unnoticed and a dimension change would
+        # surface as an assertion instead of an actionable error.
+        from lightrag.kg.vector_space import (
+            check_marker,
+            warn_if_marker_absent,
+        )
+
+        marker = self._read_stored_marker()
+        check_marker(
+            marker,
+            self.embedding_func,
+            container=self._client_file_name,
+            workspace=self.workspace,
+        )
+        warn_if_marker_absent(
+            marker,
+            self.embedding_func,
+            container=self._client_file_name,
+            workspace=self.workspace,
+        )
+
+        # 延迟删除队列：NanoVectorDB.delete() 内部执行 np.delete(matrix, idx,
+        # axis=0)，每次都是整张矩阵复制。merge 阶段按关系逐条删除会把这一步
+        # 变成 O(N²) 的矩阵拷贝（实测可占 89% CPU）。这里只累积 id，在
+        # index_done_callback 时一次性删除，把 N 次拷贝降为 1 次。
+        self._pending_deletes: set[str] = set()
+
         self._client = NanoVectorDB(
             self.embedding_func.embedding_dim,
             storage_file=self._client_file_name,
         )
+
+    def _read_stored_marker(self) -> dict | None:
+        """Read this file's embedding-space marker, if it has one.
+
+        Read from the raw file rather than the client's in-memory storage so a
+        marker written by a previous process is seen before any client call.
+        """
+        try:
+            data = load_json(self._client_file_name)
+        except Exception as e:
+            logger.warning(
+                f"[{self.workspace}] Could not read vector storage marker from "
+                f"{self._client_file_name}: {e}"
+            )
+            return None
+        if not isinstance(data, dict):
+            return None
+        marker = {
+            key: data.get(key)
+            for key in ("lightrag_embedding_model", "lightrag_embedding_dim")
+            if data.get(key) is not None
+        }
+        return marker or None
 
     async def initialize(self):
         """Initialize storage data"""
@@ -72,6 +130,17 @@ class NanoVectorDBStorage(BaseVectorStorage):
         # Get the storage lock for use in other methods
         self._storage_lock = get_namespace_lock(
             self.namespace, workspace=self.workspace
+        )
+
+    async def finalize(self):
+        """Release this instance's update flag from process-wide state.
+
+        The flag is registered when the storage initializes and was never
+        unregistered, so each knowledge base opened and then evicted or
+        deleted left one behind for the life of the process.
+        """
+        await release_update_flag(
+            self.namespace, self.storage_updated, workspace=self.workspace
         )
 
     async def _get_client(self):
@@ -134,6 +203,11 @@ class NanoVectorDBStorage(BaseVectorStorage):
                 d["__vector__"] = embeddings[i]
             client = await self._get_client()
             results = client.upsert(datas=list_data)
+            # A fresh upsert supersedes a queued deletion of the same id.
+            # Ingestion rewrites every relationship as delete-then-upsert of
+            # one id, so without this the commit removed the row the upsert
+            # had just written -- every relationship vector, every batch.
+            self._pending_deletes.difference_update(data.keys())
             return results
         else:
             # sometimes the embedding is not returned correctly. just log it.
@@ -168,6 +242,9 @@ class NanoVectorDBStorage(BaseVectorStorage):
                 "created_at": dp.get("__created_at__"),
             }
             for dp in results
+            # A queued deletion must be invisible immediately, even though the
+            # matrix row is only removed at the next commit.
+            if dp["__id__"] not in self._pending_deletes
         ]
         return results
 
@@ -188,18 +265,12 @@ class NanoVectorDBStorage(BaseVectorStorage):
             ids: List of vector IDs to be deleted
         """
         try:
-            client = await self._get_client()
-            # Record count before deletion
-            before_count = len(client)
-
-            client.delete(ids)
-
-            # Calculate actual deleted count
-            after_count = len(client)
-            deleted_count = before_count - after_count
-
+            # Defer the matrix mutation to index_done_callback: see
+            # _pending_deletes. The id is filtered out of reads immediately, so
+            # callers observe the deletion right away.
+            self._pending_deletes.update(ids)
             logger.debug(
-                f"[{self.workspace}] Successfully deleted {deleted_count} vectors from {self.namespace}"
+                f"[{self.workspace}] Queued {len(ids)} vector deletions from {self.namespace}"
             )
         except Exception as e:
             logger.error(
@@ -220,12 +291,12 @@ class NanoVectorDBStorage(BaseVectorStorage):
                 f"[{self.workspace}] Attempting to delete entity {entity_name} with ID {entity_id}"
             )
 
-            # Check if the entity exists
+            # Check if the entity exists (reads hide already-queued deletions)
             client = await self._get_client()
             if client.get([entity_id]):
-                client.delete([entity_id])
+                self._pending_deletes.add(entity_id)
                 logger.debug(
-                    f"[{self.workspace}] Successfully deleted entity {entity_name}"
+                    f"[{self.workspace}] Queued deletion of entity {entity_name}"
                 )
             else:
                 logger.debug(
@@ -248,7 +319,8 @@ class NanoVectorDBStorage(BaseVectorStorage):
             relations = [
                 dp
                 for dp in storage["data"]
-                if dp["src_id"] == entity_name or dp["tgt_id"] == entity_name
+                if (dp["src_id"] == entity_name or dp["tgt_id"] == entity_name)
+                and dp["__id__"] not in self._pending_deletes
             ]
             logger.debug(
                 f"[{self.workspace}] Found {len(relations)} relations for entity {entity_name}"
@@ -256,10 +328,10 @@ class NanoVectorDBStorage(BaseVectorStorage):
             ids_to_delete = [relation["__id__"] for relation in relations]
 
             if ids_to_delete:
-                client = await self._get_client()
-                client.delete(ids_to_delete)
+                self._pending_deletes.update(ids_to_delete)
                 logger.debug(
-                    f"[{self.workspace}] Deleted {len(ids_to_delete)} relations for {entity_name}"
+                    f"[{self.workspace}] Queued deletion of {len(ids_to_delete)} "
+                    f"relations for {entity_name}"
                 )
             else:
                 logger.debug(
@@ -283,6 +355,11 @@ class NanoVectorDBStorage(BaseVectorStorage):
                     self.embedding_func.embedding_dim,
                     storage_file=self._client_file_name,
                 )
+                # The reloaded file replaces rows this process upserted since
+                # its last load, so this is a declined commit (False), not a
+                # success. The queued deletions are kept: a deletion is a
+                # request about an id, it stays hidden from reads, and the
+                # next commit applies it on top of the reloaded rows.
                 # Reset update flag
                 self.storage_updated.value = False
                 return False  # Return error
@@ -290,8 +367,61 @@ class NanoVectorDBStorage(BaseVectorStorage):
         # Acquire lock and perform persistence
         async with self._storage_lock:
             try:
-                # Save data to disk
-                self._client.save()
+                # Apply every queued deletion in ONE matrix operation. Doing it
+                # here (not per delete call) is what turns the merge phase's
+                # N deletes from N full-matrix copies into a single one.
+                if self._pending_deletes:
+                    try:
+                        self._client.delete(sorted(self._pending_deletes))
+                    except Exception as delete_error:
+                        logger.warning(
+                            f"[{self.workspace}] Failed to apply {len(self._pending_deletes)} "
+                            f"deferred deletions to {self.namespace}: {delete_error}"
+                        )
+                    else:
+                        logger.debug(
+                            f"[{self.workspace}] Applied {len(self._pending_deletes)} "
+                            f"deferred deletions to {self.namespace}"
+                        )
+                        self._pending_deletes.clear()
+                    # On failure the ids stay queued: their rows are still
+                    # hidden from reads, and the next commit retries.
+
+                # Save data to disk. NanoVectorDB.save() writes straight to
+                # storage_file, so point it at a sibling tmp for the duration
+                # of the write and let atomic_write publish it with a rename:
+                # a crash mid-save would otherwise truncate the JSON matrix
+                # and lose every vector in this namespace.
+                from lightrag.file_atomic import atomic_write
+                from lightrag.kg.vector_space import build_marker
+
+                original_storage_file = self._client.storage_file
+                marker = build_marker(self.embedding_func)
+
+                def _do_save(tmp_path: str) -> None:
+                    self._client.storage_file = tmp_path
+                    try:
+                        self._client.save()
+                    finally:
+                        self._client.storage_file = original_storage_file
+                    if marker:
+                        # NanoVectorDB owns the file format, so stamp the marker
+                        # onto what it just wrote rather than trying to inject a
+                        # field it does not know about.
+                        _stamp_marker(tmp_path)
+
+                def _stamp_marker(path: str) -> None:
+                    import json
+
+                    with open(path, encoding="utf-8") as f:
+                        payload = json.load(f)
+                    if not isinstance(payload, dict):
+                        return
+                    payload.update(marker)
+                    with open(path, "w", encoding="utf-8") as f:
+                        json.dump(payload, f, ensure_ascii=False)
+
+                atomic_write(original_storage_file, _do_save, workspace=self.workspace)
                 # Notify other processes that data has been updated
                 await set_all_update_flags(self.namespace, workspace=self.workspace)
                 # Reset own update flag to avoid self-reloading
@@ -316,7 +446,7 @@ class NanoVectorDBStorage(BaseVectorStorage):
         """
         client = await self._get_client()
         result = client.get([id])
-        if result:
+        if result and result[0].get("__id__") not in self._pending_deletes:
             dp = result[0]
             return {
                 **{k: v for k, v in dp.items() if k != "vector"},
@@ -342,7 +472,7 @@ class NanoVectorDBStorage(BaseVectorStorage):
         result_map: dict[str, dict[str, Any]] = {}
 
         for dp in results:
-            if not dp:
+            if not dp or dp.get("__id__") in self._pending_deletes:
                 continue
             record = {
                 **{k: v for k, v in dp.items() if k != "vector"},
@@ -377,7 +507,12 @@ class NanoVectorDBStorage(BaseVectorStorage):
 
         vectors_dict = {}
         for result in results:
-            if result and "vector" in result and "__id__" in result:
+            if (
+                result
+                and "vector" in result
+                and "__id__" in result
+                and result["__id__"] not in self._pending_deletes
+            ):
                 # Decompress vector data (Base64 + zlib + Float16 compressed)
                 decoded = base64.b64decode(result["vector"])
                 decompressed = zlib.decompress(decoded)

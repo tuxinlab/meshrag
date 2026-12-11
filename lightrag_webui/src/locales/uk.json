@@ -64,6 +64,7 @@
     "saving": "Збереження...",
     "saveFailed": "Збереження не вдалося",
     "delete": "Видалити",
+    "actions": "Дії",
     "refresh": "Оновити",
     "edit": "Редагувати",
     "saveSuccess": "Збережено",
@@ -468,6 +469,7 @@
       "keywordsPlaceholder": "Ключові слова",
       "descriptionPlaceholder": "Опис",
       "entitiesRequired": "Потрібні обидві сутності",
+      "entitiesMustDiffer": "Вихідна та цільова сутності мають відрізнятися",
       "success": "Зв'язок створено"
     },
     "mergeEntities": {
@@ -527,7 +529,8 @@
         "relationships": "Зв'язки",
         "chunks": "Фрагменти",
         "references": "Посилання"
-      }
+      },
+      "hitChunks": "Знайдені фрагменти"
     },
     "querySettings": {
       "parametersTitle": "Параметри",
@@ -615,17 +618,21 @@
       "groupParams": "Параметри пошуку",
       "groupOutput": "Виведення",
       "streamOn": "потокове",
-      "streamOff": "блокувальне"
+      "streamOff": "блокувальне",
+      "collapse": "Згорнути панель",
+      "expand": "Показати параметри"
     }
   },
   "apiSite": {
     "loading": "Завантаження документації API..."
   },
   "apiKeyAlert": {
+    "label": "Ключ API",
     "title": "Потрібен API ключ",
     "description": "Будь ласка, введіть ваш API ключ для доступу до сервісу",
     "placeholder": "Введіть ваш API ключ",
-    "save": "Зберегти"
+    "save": "Зберегти",
+    "invalid": "Ключ API відхилено"
   },
   "pagination": {
     "showing": "Показано {{start}} до {{end}} з {{total}} записів",

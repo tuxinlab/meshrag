@@ -64,6 +64,7 @@
     "saving": "保存中...",
     "saveFailed": "保存に失敗しました",
     "delete": "削除",
+    "actions": "操作",
     "refresh": "更新",
     "edit": "編集",
     "saveSuccess": "保存しました",
@@ -468,6 +469,7 @@
       "keywordsPlaceholder": "キーワード",
       "descriptionPlaceholder": "説明",
       "entitiesRequired": "両エンティティが必要です",
+      "entitiesMustDiffer": "始点と終点には別のエンティティを指定してください",
       "success": "リレーションを作成しました"
     },
     "mergeEntities": {
@@ -527,7 +529,8 @@
         "relationships": "リレーション",
         "chunks": "チャンク",
         "references": "参照"
-      }
+      },
+      "hitChunks": "ヒットしたチャンク"
     },
     "querySettings": {
       "parametersTitle": "パラメータ",
@@ -615,17 +618,21 @@
       "groupParams": "検索パラメータ",
       "groupOutput": "出力",
       "streamOn": "ストリーミング",
-      "streamOff": "ブロッキング"
+      "streamOff": "ブロッキング",
+      "collapse": "パネルを折りたたむ",
+      "expand": "パラメータを表示"
     }
   },
   "apiSite": {
     "loading": "APIドキュメントを読み込み中..."
   },
   "apiKeyAlert": {
+    "label": "APIキー",
     "title": "APIキーが必要です",
     "description": "サービスにアクセスするには、APIキーを入力してください",
     "placeholder": "APIキーを入力",
-    "save": "保存"
+    "save": "保存",
+    "invalid": "APIキーが拒否されました"
   },
   "pagination": {
     "showing": "{{start}}から{{end}}まで、全{{total}}件を表示",

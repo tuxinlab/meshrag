@@ -24,6 +24,7 @@ from fastapi import (
 from pydantic import BaseModel, Field, field_validator
 
 from lightrag import LightRAG
+from lightrag.exceptions import GraphWriteBusyError
 from lightrag.base import DeletionResult, DocProcessingStatus, DocStatus
 from lightrag.utils import (
     generate_track_id,
@@ -83,14 +84,21 @@ temp_prefix = "__tmp__"
 
 def sanitize_filename(filename: str, input_dir: Path) -> str:
     """
-    Sanitize uploaded filename to prevent Path Traversal attacks.
+    Validate an uploaded filename to prevent path traversal.
+
+    Unlike a sanitizer, this REJECTS an unsafe name instead of rewriting it.
+    Rewriting is silently lossy: "a/../b.pdf" collapses to "ab.pdf" and
+    "report..final.pdf" to "reportfinal.pdf", so the stored name no longer
+    matches what the user uploaded — dedup then compares different documents
+    as equal, and the audit trail shows a file that never existed. A 400 that
+    names the problem is the honest answer.
 
     Args:
         filename: The original filename from the upload
         input_dir: The target input directory
 
     Returns:
-        str: Sanitized filename that is safe to use
+        str: The filename unchanged, when it is safe
 
     Raises:
         HTTPException: If the filename is unsafe or invalid
@@ -99,31 +107,47 @@ def sanitize_filename(filename: str, input_dir: Path) -> str:
     if not filename or not filename.strip():
         raise HTTPException(status_code=400, detail="Filename cannot be empty")
 
-    # Remove path separators and traversal sequences
-    clean_name = filename.replace("/", "").replace("\\", "")
-    clean_name = clean_name.replace("..", "")
-
-    # Remove control characters and null bytes
-    clean_name = "".join(c for c in clean_name if ord(c) >= 32 and c != "\x7f")
-
-    # Remove leading/trailing whitespace and dots
-    clean_name = clean_name.strip().strip(".")
-
-    # Check if anything is left after sanitization
-    if not clean_name:
+    # A path separator means the client sent a path, not a file name. Rejecting
+    # (rather than stripping) also keeps Windows reserved separators like ':' out.
+    if "/" in filename or "\\" in filename or ":" in filename:
         raise HTTPException(
-            status_code=400, detail="Invalid filename after sanitization"
+            status_code=400,
+            detail=(
+                "Invalid filename: must not contain path separators "
+                "('/', '\\\\') or ':'"
+            ),
         )
 
-    # Verify the final path stays within the input directory
+    if filename in (".", ".."):
+        raise HTTPException(status_code=400, detail="Invalid filename")
+
+    # Control characters and NUL bytes have no place in a file name and can
+    # truncate the path at the OS layer.
+    if any(ord(c) < 32 or c == "\x7f" for c in filename):
+        raise HTTPException(
+            status_code=400, detail="Invalid filename: contains control characters"
+        )
+
+    # Windows silently strips a trailing dot/space, so "a.pdf " and "a.pdf"
+    # would alias the same file while looking distinct to dedup.
+    if filename != filename.strip() or filename.endswith("."):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Invalid filename: must not begin or end with whitespace "
+                "or end with a dot"
+            ),
+        )
+
+    # Final containment check, defence in depth for anything the rules above miss.
     try:
-        final_path = (input_dir / clean_name).resolve()
+        final_path = (input_dir / filename).resolve()
         if not final_path.is_relative_to(input_dir.resolve()):
             raise HTTPException(status_code=400, detail="Unsafe filename detected")
     except (OSError, ValueError):
         raise HTTPException(status_code=400, detail="Invalid filename")
 
-    return clean_name
+    return filename
 
 
 class ScanResponse(BaseModel):
@@ -319,13 +343,13 @@ class UpdateResponse(BaseModel):
     """Response model for single document update operation
 
     Attributes:
-        status: Status of the operation (success, unchanged, not_found, fail)
+        status: Status of the operation (success, unchanged, not_found, busy, fail)
         message: Detailed message describing the operation result
         doc_id: Document ID (if operation was successful or unchanged)
         track_id: Tracking ID for monitoring processing status (if updated)
     """
 
-    status: Literal["success", "unchanged", "not_found", "fail"] = Field(
+    status: Literal["success", "unchanged", "not_found", "busy", "fail"] = Field(
         description="Status of the operation"
     )
     message: str = Field(description="Message describing the operation result")
@@ -1251,6 +1275,89 @@ def _extract_pdf_pypdf(file_bytes: bytes, password: str = None) -> str:
     return content
 
 
+def _native_docx_parse_enabled() -> bool:
+    """Whether the native DOCX parser should be used for this upload.
+
+    Native parsing runs when the operator selected paragraph-semantic chunking,
+    because that is the only consumer of its sidecar. Everything else keeps the
+    python-docx path, so enabling this changes nothing unless P is chosen.
+    """
+    strategy = (os.getenv("CHUNKING_STRATEGY") or "F").strip().upper()
+    return strategy == "P"
+
+
+async def _parse_docx_native(
+    rag, file_path: Path, doc_id: str | None = None
+) -> tuple[str, str] | None:
+    """Parse a DOCX with the native engine, producing a blocks sidecar.
+
+    Returns ``(merged_text, sidecar_location)`` or ``None`` when the parse
+    produced nothing usable, so the caller can fall back to python-docx instead
+    of failing the upload.
+    """
+    try:
+        from lightrag.parser.base import ParseContext
+        from lightrag.parser.docx.parser import NativeDocxParser
+
+        ctx = ParseContext(
+            rag=rag,
+            doc_id=doc_id or file_path.stem,
+            file_path=str(file_path),
+            content_data={"source_file": str(file_path)},
+            parsed_root=file_path.parent,
+        )
+        result = await NativeDocxParser().parse(ctx)
+        text = result.content or ""
+        if not text.strip():
+            return None
+        sidecar = ""
+        if result.blocks_path:
+            from lightrag.utils import sidecar_uri_for
+
+            sidecar = sidecar_uri_for(Path(result.blocks_path).parent)
+
+            # Fold image descriptions into the text before chunking, so a
+            # document whose meaning lives in its diagrams contributes more than
+            # an empty placeholder. No-op unless VLM_PROCESS_ENABLE is set and
+            # the vlm role resolves; any failure leaves the text untouched.
+            try:
+                from lightrag.image_analysis import (
+                    analyze_images,
+                    inject_image_descriptions,
+                )
+
+                descriptions = await analyze_images(
+                    sidecar_dir=Path(result.blocks_path).parent,
+                    global_config=rag._build_global_config(),
+                    language=str(
+                        (getattr(rag, "addon_params", None) or {}).get(
+                            "language", "English"
+                        )
+                    ),
+                )
+                if descriptions:
+                    # Paragraph-semantic chunking re-reads the sidecar, so the
+                    # description has to land THERE. Injecting the in-memory
+                    # text alone would be discarded at chunk time.
+                    from lightrag.image_analysis import inject_into_sidecar
+
+                    inject_into_sidecar(Path(result.blocks_path), descriptions)
+                    text = inject_image_descriptions(text, descriptions)
+            except Exception as e:
+                logger.warning(f"[Native DOCX] image analysis skipped: {e}")
+        logger.info(
+            f"[Native DOCX] parsed {file_path.name}: "
+            f"{len(text)} chars, sidecar={'yes' if sidecar else 'no'}"
+        )
+        return text, sidecar
+    except Exception as e:
+        logger.warning(
+            f"[Native DOCX] failed for {file_path.name}, falling back to "
+            f"python-docx: {e}"
+        )
+        return None
+
+
 def _extract_docx(file_bytes: bytes) -> str:
     """Extract DOCX content including tables in document order (synchronous).
 
@@ -1264,6 +1371,15 @@ def _extract_docx(file_bytes: bytes) -> str:
     from docx import Document  # type: ignore
     from docx.table import Table  # type: ignore
     from docx.text.paragraph import Paragraph  # type: ignore
+
+    # Refuse a package whose declared expansion is far larger than its size
+    # BEFORE python-docx starts inflating entries. The native and legacy DOCX
+    # engines already enforce this; this pre-enqueue extraction path takes the
+    # raw upload bytes and used to skip it, so a small file declaring gigabytes
+    # could exhaust memory here.
+    from lightrag.parser.docx.zip_budget import enforce_docx_decompression_budget
+
+    enforce_docx_decompression_budget(file_bytes, "<upload>")
 
     docx_file = BytesIO(file_bytes)
     doc = Document(docx_file)
@@ -1731,6 +1847,9 @@ async def pipeline_enqueue_file(
         content = ""
         ext = file_path.suffix.lower()
         file_size = 0
+        # file_path -> sidecar location, filled by the native parse path below
+        # and handed to the enqueue call so P chunking can find it.
+        sidecar_by_path: dict[str, str] = {}
 
         # Get file size for error reporting
         try:
@@ -1940,8 +2059,23 @@ async def pipeline_enqueue_file(
                                 logger.warning(
                                     f"DOCLING engine configured but not available for {file_path.name}. Falling back to python-docx."
                                 )
-                            # Use python-docx (non-blocking via to_thread)
-                            content = await asyncio.to_thread(_extract_docx, file)
+                            # Native parse keeps heading levels and table
+                            # structure, and writes the blocks sidecar that
+                            # paragraph-semantic chunking needs. Only used when
+                            # that strategy is selected, so the default path
+                            # stays byte-identical to the previous behaviour.
+                            native = None
+                            if _native_docx_parse_enabled():
+                                native = await _parse_docx_native(
+                                    rag, file_path, doc_id=None
+                                )
+                            if native is not None:
+                                content, sidecar_location = native
+                                if sidecar_location:
+                                    sidecar_by_path[file_path.name] = sidecar_location
+                            else:
+                                # Use python-docx (non-blocking via to_thread)
+                                content = await asyncio.to_thread(_extract_docx, file)
                     except Exception as e:
                         error_files = [
                             {
@@ -2087,6 +2221,7 @@ async def pipeline_enqueue_file(
                     file_paths=file_path.name,
                     track_id=track_id,
                     overwrite=overwrite,
+                    sidecars=sidecar_by_path or None,
                 )
 
                 logger.info(
@@ -2247,6 +2382,29 @@ async def pipeline_index_texts(
     await rag.apipeline_process_enqueue_documents()
 
 
+async def _pipeline_is_busy(rag: LightRAG) -> bool:
+    """Whether the ingestion pipeline currently holds this knowledge base.
+
+    A document update/overwrite is delete-then-insert, and that delete needs the
+    pipeline for itself. Checking before queueing the work keeps the API honest:
+    otherwise the request reports success while the deletion is silently
+    refused as ``not_allowed`` and the new text is lost (an overwrite would
+    even leave two rows sharing one file_path).
+
+    Without initialized shared dictionaries there is no pipeline state to read;
+    treat that as idle rather than failing the request.
+    """
+    from lightrag.kg.shared_storage import get_namespace_data
+
+    try:
+        pipeline_status = await get_namespace_data(
+            "pipeline_status", workspace=rag.workspace
+        )
+    except Exception:
+        return False
+    return bool(pipeline_status.get("busy", False))
+
+
 async def pipeline_update_document(
     rag: LightRAG,
     doc_id: str,
@@ -2283,7 +2441,13 @@ async def pipeline_update_document(
             await rag.apipeline_process_enqueue_documents()
 
         else:
-            logger.error(f"Failed to delete old document {doc_id}")
+            # The caller was told "success" when the task was queued, so this
+            # is the only place the failure can surface. Log the reason the
+            # deletion gave instead of a bare "failed".
+            logger.error(
+                f"Failed to delete old document {doc_id} before update "
+                f"(status={delete_result.status}): {delete_result.message}"
+            )
 
     except Exception as e:
         logger.error(f"Error in pipeline_update_document: {str(e)}")
@@ -3041,12 +3205,36 @@ def create_document_routes(
                     f"{pending_overwrite_delete_id} for file '{safe_filename}'"
                 )
                 try:
-                    await rag.adelete_by_doc_id(pending_overwrite_delete_id)
+                    if await _pipeline_is_busy(rag):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "Cannot overwrite a document while the pipeline is "
+                                "processing documents. Retry once it is idle."
+                            ),
+                        )
+                    overwrite_delete = await rag.adelete_by_doc_id(
+                        pending_overwrite_delete_id
+                    )
+                    if overwrite_delete.status not in ("success", "not_found"):
+                        raise HTTPException(
+                            status_code=409,
+                            detail=(
+                                "Overwrite aborted: the existing document could not "
+                                f"be removed ({overwrite_delete.message})"
+                            ),
+                        )
+                except HTTPException:
+                    # 新文件尚未入队，清理刚落盘的文件，避免残留
+                    try:
+                        file_path.unlink()
+                    except OSError:
+                        pass
+                    raise
                 except Exception as del_err:
                     logger.error(
                         f"Failed to delete existing document {pending_overwrite_delete_id}: {del_err}"
                     )
-                    # 新文件尚未入队，清理刚落盘的文件，避免残留
                     try:
                         file_path.unlink()
                     except OSError:
@@ -3125,14 +3313,34 @@ def create_document_routes(
                 if existing_doc_data:
                     if overwrite:
                         # 覆盖模式：删除已有文档，继续插入流程
-                        existing_doc_id = existing_doc_data.get("id")
+                        # get_doc_by_file_path 的返回值是否带 id 取决于后端（JSON/Redis
+                        # 不带，PG/Mongo 带），必须单独取 id 才能跨后端一致。
+                        existing_doc_id = await rag.doc_status.get_doc_id_by_file_path(
+                            request.file_source
+                        )
                         if existing_doc_id:
                             logger.info(
                                 f"Overwrite mode: deleting existing document {existing_doc_id} "
                                 f"for file_source '{request.file_source}'"
                             )
+                            # The delete needs the pipeline for itself. While a
+                            # job holds it adelete_by_doc_id answers not_allowed
+                            # WITHOUT raising, so falling through used to enqueue
+                            # the new text next to the old document and leave two
+                            # rows with the same file_path.
+                            if await _pipeline_is_busy(rag):
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail=(
+                                        "Cannot overwrite a document while the "
+                                        "pipeline is processing documents. Retry "
+                                        "once it is idle."
+                                    ),
+                                )
                             try:
-                                await rag.adelete_by_doc_id(existing_doc_id)
+                                delete_result = await rag.adelete_by_doc_id(
+                                    existing_doc_id
+                                )
                             except Exception as del_err:
                                 logger.error(
                                     f"Failed to delete existing document {existing_doc_id}: {del_err}"
@@ -3140,6 +3348,21 @@ def create_document_routes(
                                 raise HTTPException(
                                     status_code=500,
                                     detail=f"Failed to delete existing document: {del_err}",
+                                )
+                            if delete_result.status not in ("success", "not_found"):
+                                # Refuse instead of enqueueing on top of a
+                                # document that is still there.
+                                logger.error(
+                                    f"Overwrite of {existing_doc_id} could not delete "
+                                    f"the old document (status={delete_result.status}): "
+                                    f"{delete_result.message}"
+                                )
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail=(
+                                        "Overwrite aborted: the existing document "
+                                        f"could not be removed ({delete_result.message})"
+                                    ),
                                 )
                     else:
                         # 默认行为：返回 duplicated
@@ -3162,7 +3385,25 @@ def create_document_routes(
                         f"Overwrite mode: deleting existing document with same content {content_doc_id}"
                     )
                     try:
-                        await rag.adelete_by_doc_id(content_doc_id)
+                        if await _pipeline_is_busy(rag):
+                            raise HTTPException(
+                                status_code=409,
+                                detail=(
+                                    "Cannot overwrite a document while the pipeline "
+                                    "is processing documents. Retry once it is idle."
+                                ),
+                            )
+                        overwrite_delete = await rag.adelete_by_doc_id(content_doc_id)
+                        if overwrite_delete.status not in ("success", "not_found"):
+                            raise HTTPException(
+                                status_code=409,
+                                detail=(
+                                    "Overwrite aborted: the existing document could "
+                                    f"not be removed ({overwrite_delete.message})"
+                                ),
+                            )
+                    except HTTPException:
+                        raise
                     except Exception as del_err:
                         logger.error(
                             f"Failed to delete existing document {content_doc_id}: {del_err}"
@@ -3198,6 +3439,9 @@ def create_document_routes(
                 message="Text successfully received. Processing will continue in background.",
                 track_id=track_id,
             )
+        except HTTPException:
+            # Refusals such as a busy pipeline must keep their status code.
+            raise
         except Exception as e:
             logger.error(f"Error /documents/text: {str(e)}")
             logger.error(traceback.format_exc())
@@ -3251,14 +3495,44 @@ def create_document_routes(
                         if existing_doc_data:
                             if overwrite:
                                 # 覆盖模式：删除已有文档
-                                existing_doc_id = existing_doc_data.get("id")
+                                # 返回值是否带 id 取决于后端，单独取 id。
+                                existing_doc_id = (
+                                    await rag.doc_status.get_doc_id_by_file_path(
+                                        file_source
+                                    )
+                                )
                                 if existing_doc_id:
                                     logger.info(
                                         f"Overwrite mode: deleting existing document {existing_doc_id} "
                                         f"for file_source '{file_source}'"
                                     )
                                     try:
-                                        await rag.adelete_by_doc_id(existing_doc_id)
+                                        if await _pipeline_is_busy(rag):
+                                            raise HTTPException(
+                                                status_code=409,
+                                                detail=(
+                                                    "Cannot overwrite a document while "
+                                                    "the pipeline is processing documents. "
+                                                    "Retry once it is idle."
+                                                ),
+                                            )
+                                        overwrite_delete = await rag.adelete_by_doc_id(
+                                            existing_doc_id
+                                        )
+                                        if overwrite_delete.status not in (
+                                            "success",
+                                            "not_found",
+                                        ):
+                                            raise HTTPException(
+                                                status_code=409,
+                                                detail=(
+                                                    "Overwrite aborted: the existing "
+                                                    "document could not be removed "
+                                                    f"({overwrite_delete.message})"
+                                                ),
+                                            )
+                                    except HTTPException:
+                                        raise
                                     except Exception as del_err:
                                         logger.error(
                                             f"Failed to delete existing document {existing_doc_id}: {del_err}"
@@ -3291,7 +3565,29 @@ def create_document_routes(
                             f"Overwrite mode: deleting existing document with same content {content_doc_id}"
                         )
                         try:
-                            await rag.adelete_by_doc_id(content_doc_id)
+                            if await _pipeline_is_busy(rag):
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail=(
+                                        "Cannot overwrite a document while the "
+                                        "pipeline is processing documents. Retry "
+                                        "once it is idle."
+                                    ),
+                                )
+                            overwrite_delete = await rag.adelete_by_doc_id(
+                                content_doc_id
+                            )
+                            if overwrite_delete.status not in ("success", "not_found"):
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail=(
+                                        "Overwrite aborted: the existing document "
+                                        "could not be removed "
+                                        f"({overwrite_delete.message})"
+                                    ),
+                                )
+                        except HTTPException:
+                            raise
                         except Exception as del_err:
                             logger.error(
                                 f"Failed to delete existing document {content_doc_id}: {del_err}"
@@ -3327,6 +3623,9 @@ def create_document_routes(
                 message="Texts successfully received. Processing will continue in background.",
                 track_id=track_id,
             )
+        except HTTPException:
+            # Refusals such as a busy pipeline must keep their status code.
+            raise
         except Exception as e:
             logger.error(f"Error /documents/texts: {str(e)}")
             logger.error(traceback.format_exc())
@@ -3918,24 +4217,36 @@ def create_document_routes(
         try:
             rag = await rag_manager.get_rag(kb_id)
 
-            # 根据file_source查找文档
-            existing_doc_data = await rag.doc_status.get_doc_by_file_path(
-                request.file_source
-            )
-            if not existing_doc_data:
+            # 根据file_source查找文档。
+            # get_doc_by_file_path 的返回值是否带 id 取决于后端（JSON/Redis 不带，
+            # PG/Mongo 带），所以统一用它配套的 id 查询接口，跨后端行为一致。
+            doc_id = await rag.doc_status.get_doc_id_by_file_path(request.file_source)
+            if not doc_id:
                 return UpdateResponse(
                     status="not_found",
                     message=f"File source '{request.file_source}' not found in document storage.",
                 )
 
             # 检查内容是否变化
-            doc_id = existing_doc_data["id"]
             content_data = await rag.full_docs.get_by_id(doc_id)
 
             if content_data and content_data["content"] == request.text:
                 return UpdateResponse(
                     status="unchanged",
                     message=f"Document '{request.file_source}' content unchanged. No update needed.",
+                    doc_id=doc_id,
+                )
+
+            # 更新是通过"先删后插"实现的，删除需要独占管道。管道忙碌时删除会被
+            # 拒绝（adelete_by_doc_id 返回 not_allowed），而后台任务无从把失败告
+            # 知调用方 —— 接口已经返回 success 了。先在这里拒绝，用户才知道要重试。
+            if await _pipeline_is_busy(rag):
+                return UpdateResponse(
+                    status="busy",
+                    message=(
+                        "Cannot update a document while the pipeline is processing "
+                        "documents. Retry once it is idle."
+                    ),
                     doc_id=doc_id,
                 )
 
@@ -4000,11 +4311,11 @@ def create_document_routes(
 
             for item in request.items:
                 try:
-                    existing_doc_data = await rag.doc_status.get_doc_by_file_path(
+                    # 返回值是否带 id 取决于后端，统一用 id 查询接口。
+                    doc_id = await rag.doc_status.get_doc_id_by_file_path(
                         item.file_source
                     )
-
-                    if not existing_doc_data:
+                    if not doc_id:
                         details.append(
                             UpdateDetail(
                                 file_source=item.file_source,
@@ -4015,7 +4326,6 @@ def create_document_routes(
                         not_found_count += 1
                         continue
 
-                    doc_id = existing_doc_data["id"]
                     content_data = await rag.full_docs.get_by_id(doc_id)
 
                     if content_data and content_data["content"] == item.text:
@@ -4028,6 +4338,23 @@ def create_document_routes(
                             )
                         )
                         unchanged_count += 1
+                        continue
+
+                    # Same delete-then-insert constraint as the single update:
+                    # a busy pipeline refuses the delete and the background task
+                    # cannot report that back, so refuse up front.
+                    if await _pipeline_is_busy(rag):
+                        details.append(
+                            UpdateDetail(
+                                file_source=item.file_source,
+                                status="fail",
+                                message=(
+                                    "Cannot update while the pipeline is processing "
+                                    "documents. Retry once it is idle."
+                                ),
+                                doc_id=doc_id,
+                            )
+                        )
                         continue
 
                     track_id = generate_track_id("update")
@@ -4147,6 +4474,13 @@ def create_document_routes(
             # Set doc_id to empty string since this is an entity operation, not document
             result.doc_id = ""
             return result
+        except GraphWriteBusyError as busy:
+            logger.warning(str(busy))
+            raise HTTPException(
+                status_code=503,
+                detail=f"delete_entity did not run: {busy}",
+                headers={"Retry-After": "30"},
+            )
         except HTTPException:
             raise
         except Exception as e:
@@ -4186,6 +4520,13 @@ def create_document_routes(
             # Set doc_id to empty string since this is a relation operation, not document
             result.doc_id = ""
             return result
+        except GraphWriteBusyError as busy:
+            logger.warning(str(busy))
+            raise HTTPException(
+                status_code=503,
+                detail=f"delete_relation did not run: {busy}",
+                headers={"Retry-After": "30"},
+            )
         except HTTPException:
             raise
         except Exception as e:

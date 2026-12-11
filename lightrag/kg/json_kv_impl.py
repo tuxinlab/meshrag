@@ -18,6 +18,7 @@ from .shared_storage import (
     get_update_flag,
     set_all_update_flags,
     clear_all_update_flags,
+    release_namespace_hold,
     try_initialize_namespace,
 )
 
@@ -41,6 +42,7 @@ class JsonKVStorage(BaseKVStorage):
         self._data = None
         self._storage_lock = None
         self.storage_updated = None
+        self._holds_namespace = False
 
     async def initialize(self):
         """Initialize storage data"""
@@ -50,29 +52,48 @@ class JsonKVStorage(BaseKVStorage):
         self.storage_updated = await get_update_flag(
             self.namespace, workspace=self.workspace
         )
+        # A hard kill can leave a ``.tmp`` sibling behind, which nothing
+        # would clean up otherwise: reap the stale ones once, at startup.
+        from lightrag.file_atomic import reap_orphan_tmp_files
+
+        reap_orphan_tmp_files(self._file_name, workspace=self.workspace)
         async with get_data_init_lock():
             # check need_init must before get_namespace_data
             need_init = await try_initialize_namespace(
                 self.namespace, workspace=self.workspace
             )
+            self._holds_namespace = True
             self._data = await get_namespace_data(
                 self.namespace, workspace=self.workspace
             )
             if need_init:
-                loaded_data = load_json(self._file_name) or {}
-                async with self._storage_lock:
-                    # Migrate legacy cache structure if needed
-                    if self.namespace.endswith("_cache"):
-                        loaded_data = await self._migrate_legacy_cache_structure(
-                            loaded_data
-                        )
+                try:
+                    loaded_data = load_json(self._file_name) or {}
+                    async with self._storage_lock:
+                        # Migrate legacy cache structure if needed
+                        if self.namespace.endswith("_cache"):
+                            loaded_data = await self._migrate_legacy_cache_structure(
+                                loaded_data
+                            )
 
-                    self._data.update(loaded_data)
-                    data_count = len(loaded_data)
-
-                    logger.info(
-                        f"[{self.workspace}] Process {os.getpid()} KV load {self.namespace} with {data_count} records"
+                        self._data.update(loaded_data)
+                except BaseException:
+                    # This instance is being discarded without finalize().
+                    # Giving up the load flag here is what makes the next
+                    # attempt read the file again; left standing, that
+                    # instance skipped the load and its first commit wrote a
+                    # near-empty dict over the data.
+                    self._holds_namespace = False
+                    await release_namespace_hold(
+                        self.namespace,
+                        self.storage_updated,
+                        workspace=self.workspace,
                     )
+                    raise
+
+                logger.info(
+                    f"[{self.workspace}] Process {os.getpid()} KV load {self.namespace} with {len(loaded_data)} records"
+                )
 
     async def index_done_callback(self) -> None:
         async with self._storage_lock:
@@ -295,8 +316,27 @@ class JsonKVStorage(BaseKVStorage):
         return migrated_data
 
     async def finalize(self):
-        """Finalize storage resources
-        Persistence cache data to disk before exiting
+        """Finalize storage resources.
+
+        Persists whatever is still only in memory, then gives up this
+        instance's hold on the shared namespace. The save must happen first:
+        the release clears the shared dict in place, so releasing without
+        flushing would drop records that had not reached disk yet (which is
+        exactly what a caller does when it creates a second instance on the
+        same working directory right after finalizing the first).
         """
-        if self.namespace.endswith("_cache"):
-            await self.index_done_callback()
+        # Persist unconditionally. Previously only *_cache namespaces were
+        # flushed here, so any other namespace relied on a prior
+        # index_done_callback having already run.
+        await self.index_done_callback()
+        # Give up this instance's hold on the shared namespace. Without it the
+        # shared dict stays resident after a knowledge base is evicted from the
+        # instance cache, so memory grows with every KB ever touched.
+        # Once per instance: a second call would release a hold that belongs
+        # to another instance and clear the shared dict under it.
+        if not self._holds_namespace:
+            return
+        self._holds_namespace = False
+        await release_namespace_hold(
+            self.namespace, self.storage_updated, workspace=self.workspace
+        )

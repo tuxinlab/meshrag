@@ -64,6 +64,7 @@
     "saving": "저장 중...",
     "saveFailed": "저장 실패",
     "delete": "삭제",
+    "actions": "작업",
     "refresh": "새로고침",
     "edit": "편집",
     "saveSuccess": "저장되었습니다",
@@ -468,6 +469,7 @@
       "keywordsPlaceholder": "키워드",
       "descriptionPlaceholder": "설명",
       "entitiesRequired": "두 엔티티 모두 필요합니다",
+      "entitiesMustDiffer": "출발 엔티티와 도착 엔티티는 달라야 합니다",
       "success": "관계가 생성되었습니다"
     },
     "mergeEntities": {
@@ -527,7 +529,8 @@
         "relationships": "관계",
         "chunks": "청크",
         "references": "참고문헌"
-      }
+      },
+      "hitChunks": "적중한 청크"
     },
     "querySettings": {
       "parametersTitle": "매개변수",
@@ -615,17 +618,21 @@
       "groupParams": "조회 매개변수",
       "groupOutput": "출력",
       "streamOn": "스트리밍",
-      "streamOff": "차단식"
+      "streamOff": "차단식",
+      "collapse": "패널 접기",
+      "expand": "매개변수 표시"
     }
   },
   "apiSite": {
     "loading": "API 문서 로드 중..."
   },
   "apiKeyAlert": {
+    "label": "API 키",
     "title": "API 키가 필요합니다",
     "description": "서비스에 액세스하려면 API 키를 입력하세요",
     "placeholder": "API 키 입력",
-    "save": "저장"
+    "save": "저장",
+    "invalid": "API 키가 거부되었습니다"
   },
   "pagination": {
     "showing": "전체 {{total}}개 중 {{start}}-{{end}}",

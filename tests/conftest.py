@@ -4,8 +4,15 @@ Pytest configuration for LightRAG tests.
 This file provides command-line options and fixtures for test configuration.
 """
 
+import os
+
 import pytest
 from fastapi import FastAPI
+
+# The /ext/* mock endpoints take their bearer key from EXT_KB_TEST_API_KEY and
+# serve 503 when it is unset, so the suite supplies one for its own process.
+EXT_KB_TEST_API_KEY_FOR_TESTS = "ext-kb-test-sk-2026"
+os.environ.setdefault("EXT_KB_TEST_API_KEY", EXT_KB_TEST_API_KEY_FOR_TESTS)
 
 
 def pytest_configure(config):

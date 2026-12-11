@@ -229,3 +229,25 @@ async def test_json_backend_same_tier_takes_latest(tmp_path):
         )
     finally:
         await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_by_file_path_record_has_no_id_field_but_id_lookup_works(tmp_path):
+    """返回记录本身不含 id，调用方必须用 get_doc_id_by_file_path 取 id。
+
+    JSON/Redis 后端的记录以 doc_id 为存储 key，返回值里没有 ``id`` 字段；PG/Mongo
+    则把 id 塞进了返回值。路由层曾经直接读 ``existing_doc_data["id"]``，在默认的
+    文件存储下必然 KeyError，导致 /text/update 返回 fail。这个测试把契约固定下来。
+    """
+    rag = await _build_rag(tmp_path)
+    try:
+        await rag.doc_status.upsert(
+            {"doc-1": _doc("processed", "2026-01-01", "track-1")}
+        )
+
+        doc = await rag.doc_status.get_doc_by_file_path("same.txt")
+        assert doc is not None
+        assert "id" not in doc
+        assert await rag.doc_status.get_doc_id_by_file_path("same.txt") == "doc-1"
+    finally:
+        await rag.finalize_storages()

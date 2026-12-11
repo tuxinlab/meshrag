@@ -106,6 +106,72 @@ class PipelineCancelledException(Exception):
         self.message = message
 
 
+class GraphWriteBusyError(RuntimeError):
+    """An admin graph write gave up waiting for the ingestion pipeline.
+
+    The single-writer graph backends (NetworkX) cannot accept an admin mutation
+    while the pipeline holds its in-memory batch: the admin commit would make
+    the pipeline's next read reload from disk and silently drop the merge it had
+    already applied. The admin write therefore waits for the pipeline to go
+    idle, and raises this once that wait exceeds its budget. Retryable — the
+    caller should ask the user to try again after ingestion finishes.
+    """
+
+
+class IndexFlushError(RuntimeError):
+    """A storage backend did not make a commit durable.
+
+    ``index_done_callback`` reports that in two ways: by raising, or by
+    returning ``False`` when it declined the commit (another process
+    published first, or a recovery reload is still owed). Both mean the
+    mutations the commit was supposed to publish are not on disk, so the
+    caller must not report success: a document must not stay PROCESSED, and
+    an admin write must not answer 200.
+
+    Carries the storage class name and namespace so the failure names the
+    store; the underlying error is kept as ``__cause__``.
+    """
+
+    def __init__(self, storage_name: str, namespace: str, cause: BaseException):
+        self.storage_name = storage_name
+        self.namespace = namespace
+        super().__init__(f"{storage_name}[{namespace}] index flush failed: {cause}")
+
+
+class EmptyTruncatedResponseError(RuntimeError):
+    """A token-limit-truncated LLM response that carried nothing usable.
+
+    Two raise surfaces share it:
+
+    - the provider binding, when the response is empty and the finish reason is
+      the output token limit — the shape a thinking model returns when its
+      reasoning trace consumes the whole ``max_tokens`` budget before any
+      content is emitted;
+    - ``use_llm_func_with_cache``, for the case no binding can see: the trace
+      arrives inline as ``<think>...</think>`` with no answer after it, which is
+      NON-empty at the binding's own check and visibly empty only after
+      ``remove_think_tags``.
+
+    Deliberately absent from the binding's retry predicate, unlike the retryable
+    response-validity errors: hitting the token limit is a property of the
+    prompt and the configured output budget, so re-running the same call
+    re-buys the same full-budget generation just to fail identically. With a
+    reasoning model that generation can take minutes. Failing once is what
+    stops an empty knowledge graph from being indexed and reported as success.
+    """
+
+
+class ReasoningOnlyResponseError(RuntimeError):
+    """A query answer that carried a reasoning trace and no answer text.
+
+    A ``<think>...</think>`` trace with nothing after it is a NON-empty string,
+    so it would otherwise be returned — and cached — as the answer. Raised for
+    the sources no binding check sees: inline ``<think>`` in ``content``, custom
+    LLM functions. The token-limit variant raises
+    :class:`EmptyTruncatedResponseError` instead.
+    """
+
+
 class ChunkTokenLimitExceededError(ValueError):
     """Raised when a chunk exceeds the configured token limit."""
 
@@ -153,3 +219,33 @@ class CircuitBreakerOpenError(Exception):
             f"Consecutive failures: {failure_count}. "
             f"Requests will be retried after {recovery_timeout:.1f}s recovery timeout."
         )
+
+
+class BlocksSidecarCorruptError(ValueError):
+    """Raised when a ``*.blocks.jsonl`` sidecar has invalid encoding or rows.
+
+    Invalid JSON or UTF-8, or a content row without a string ``content`` field,
+    mean the parse-time structure of the document is damaged. Paragraph-semantic
+    chunking raises this instead of chunking the rows that still parse (which
+    would silently lose the damaged row's text) or degrading to another strategy
+    (which is recorded nowhere). The pipeline marks the document FAILED.
+
+    Retrying does not help: a pre-parsed document reuses its existing sidecar.
+    The document must be deleted and uploaded again so the parser regenerates it.
+    """
+
+    def __init__(
+        self,
+        blocks_path: str,
+        reason: str,
+        line_number: int | None = None,
+    ) -> None:
+        line_note = f" at line {line_number}" if line_number is not None else ""
+        super().__init__(
+            f"blocks.jsonl at {blocks_path} is corrupt{line_note}: {reason}. "
+            "Paragraph-semantic chunking cannot use a damaged sidecar; delete "
+            "the document and upload it again to regenerate it."
+        )
+        self.blocks_path = blocks_path
+        self.reason = reason
+        self.line_number = line_number

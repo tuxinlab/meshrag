@@ -14,8 +14,8 @@ import pytest
 from fastapi.testclient import TestClient
 from unittest.mock import AsyncMock, MagicMock, patch
 
-# /ext/* 模拟端点要求 Bearer token；须与 lightrag/api/routers/query_routes.py 中
-# create_query_routes 内的 EXT_KB_TEST_API_KEY 保持一致。
+# /ext/* 模拟端点要求 Bearer token；密钥由 EXT_KB_TEST_API_KEY 环境变量提供
+# （tests/conftest.py 会为测试进程设置）。
 _EXT_KB_TEST_API_KEY = "ext-kb-test-sk-2026"
 
 
@@ -779,8 +779,12 @@ class TestQueryDataEndpoint:
 
     @pytest.mark.asyncio
     async def test_query_data_invalid_response(self, test_app):
-        """非 dict 响应应触发异常（路由 handler 的 fallback 缺少 metadata 字段，
-        Pydantic 校验失败后被 except 捕获并返回 500）。"""
+        """A non-dict result is reported as a failure, not as a 500.
+
+        The fallback used to omit the required ``metadata`` field, so pydantic
+        raised inside the handler and the generic ``except`` turned a shape
+        problem the caller can act on into "Internal Server Error".
+        """
 
         async def mock_multi_kb_get_data(*args, **kwargs):
             return "invalid response"
@@ -792,9 +796,11 @@ class TestQueryDataEndpoint:
         client = _make_client(mock_mgr)
         response = client.post("/query/data", json={"query": "test"})
 
-        # 路由 handler 对非 dict 响应尝试构造 QueryDataResponse(status="failure", ...)，
-        # 但缺少 metadata 必填字段，Pydantic 校验失败，被 except 捕获后返回 500
-        assert response.status_code == 500
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["status"] == "failure"
+        assert body["data"] == {}
+        assert body["metadata"] == {}
 
 
 # ──────────────────────────────────────────────
@@ -872,3 +878,121 @@ class TestExternalKBMockEndpoints:
         data = response.json()
         assert data["status"] == "success"
         assert "answer" in data
+
+
+@pytest.mark.offline
+class TestExternalKBMockEndpointsReadTheConfiguredKnowledgeBase:
+    """/ext/* must read the deployment's knowledge base, not a hard-coded id.
+
+    Both endpoints called ``rag_manager.get_rag("kb1")``. A deployment whose
+    knowledge base has any other name -- which is every deployment that never
+    created one called "kb1", including the default setup -- got an empty
+    retrieval from its own external-KB simulation endpoint. The existing tests
+    could not see it: they asserted on the response shape and never on which
+    knowledge base ``get_rag`` was asked for.
+    """
+
+    @staticmethod
+    def _mgr(default_kb="the-default"):
+        from unittest.mock import AsyncMock, MagicMock
+
+        rag = MagicMock()
+        rag.aquery_data = AsyncMock(
+            return_value={"status": "success", "data": {"chunks": []}}
+        )
+        rag.aquery_llm = AsyncMock(
+            return_value={
+                "status": "success",
+                "data": {"references": []},
+                "llm_response": {"content": "answer", "is_streaming": False},
+            }
+        )
+        manager = MagicMock()
+        # The endpoint reads through get_rag_or_none: a read must not create a
+        # knowledge base just because a client named one.
+        manager.get_rag_or_none = AsyncMock(return_value=rag)
+        manager.get_rag = AsyncMock(return_value=rag)
+        manager.default_kb = default_kb
+        return manager, rag
+
+    def test_retrieval_reads_the_default_knowledge_base(self, test_app):
+        manager, _ = self._mgr()
+        client = _make_client(manager)
+        resp = client.post(
+            "/ext/retrieval",
+            json={"query": "q", "top_k": 3},
+            headers={"Authorization": f"Bearer {_EXT_KB_TEST_API_KEY}"},
+        )
+        assert resp.status_code == 200
+        manager.get_rag_or_none.assert_awaited_once_with("the-default")
+
+    def test_retrieval_honours_an_explicit_knowledge_base(self, test_app):
+        manager, _ = self._mgr()
+        client = _make_client(manager)
+        resp = client.post(
+            "/ext/retrieval",
+            json={"query": "q", "top_k": 3, "kb_id": "finance"},
+            headers={"Authorization": f"Bearer {_EXT_KB_TEST_API_KEY}"},
+        )
+        assert resp.status_code == 200
+        manager.get_rag_or_none.assert_awaited_once_with("finance")
+
+    def test_rag_endpoint_reads_the_default_knowledge_base(self, test_app):
+        manager, _ = self._mgr()
+        client = _make_client(manager)
+        resp = client.post(
+            "/ext/rag",
+            json={"query": "q"},
+            headers={"Authorization": f"Bearer {_EXT_KB_TEST_API_KEY}"},
+        )
+        assert resp.status_code == 200
+        manager.get_rag_or_none.assert_awaited_once_with("the-default")
+
+
+@pytest.mark.offline
+class TestExternalKBEndpointsAreReadOnly:
+    """A read endpoint must not create a knowledge base it was asked for.
+
+    ``get_rag`` lazily creates the instance, so a caller that mistyped the id
+    used to get an empty knowledge base and "no results" instead of "no such
+    base" -- and left a new one behind on disk.
+    """
+
+    def test_unknown_kb_is_a_404(self, test_app):
+        from unittest.mock import AsyncMock, MagicMock
+
+        manager = MagicMock()
+        manager.get_rag_or_none = AsyncMock(return_value=None)
+        manager.get_rag = AsyncMock(
+            side_effect=AssertionError("get_rag must not be called by a read")
+        )
+        manager.default_kb = "default"
+
+        client = _make_client(manager)
+        resp = client.post(
+            "/ext/retrieval",
+            json={"query": "q", "kb_id": "typo-kb"},
+            headers={"Authorization": f"Bearer {_EXT_KB_TEST_API_KEY}"},
+        )
+        assert resp.status_code == 404, resp.text
+        assert "typo-kb" in resp.text
+        manager.get_rag.assert_not_awaited()
+
+    def test_rag_endpoint_is_read_only_too(self, test_app):
+        from unittest.mock import AsyncMock, MagicMock
+
+        manager = MagicMock()
+        manager.get_rag_or_none = AsyncMock(return_value=None)
+        manager.get_rag = AsyncMock(
+            side_effect=AssertionError("get_rag must not be called by a read")
+        )
+        manager.default_kb = "default"
+
+        client = _make_client(manager)
+        resp = client.post(
+            "/ext/rag",
+            json={"query": "q", "kb_id": "typo-kb"},
+            headers={"Authorization": f"Bearer {_EXT_KB_TEST_API_KEY}"},
+        )
+        assert resp.status_code == 404, resp.text
+        manager.get_rag.assert_not_awaited()

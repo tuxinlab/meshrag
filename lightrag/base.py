@@ -17,6 +17,7 @@ from typing import (
     List,
     AsyncIterator,
     Awaitable,
+    ClassVar,
 )
 from .utils import EmbeddingFunc
 from .types import KnowledgeGraph
@@ -418,6 +419,18 @@ class BaseKVStorage(StorageNameSpace, ABC):
 @dataclass
 class BaseGraphStorage(StorageNameSpace, ABC):
     """All operations related to edges in graph should be undirected."""
+
+    # 是否要求同一 workspace 内只有一个写入者。
+    #
+    # True 表示该后端把整张图放在进程内存里、以整体为单位提交，且没有
+    # pending buffer 或 redo log 可以在 reload 之后重放——因此并发写入者必须
+    # 在上层串行化。``LightRAG._admin_write_gate`` 依赖这个标记：为 True 时
+    # 管理员图写入需要与 pipeline 互斥；为 False 的服务器型后端自带行级/
+    # 事务级并发，不需要这层保护。
+    #
+    # 用 ClassVar 而不是普通注解：这些 storage 基类是 dataclass，普通注解会
+    # 变成 __init__ 字段，改变每个后端的构造签名与字段顺序。
+    requires_single_writer: ClassVar[bool] = False
 
     embedding_func: EmbeddingFunc
 

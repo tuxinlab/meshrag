@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import aiohttp
 from typing import Any, List, Dict, Optional, Tuple
 from tenacity import (
     retry,
+    retry_if_exception,
     stop_after_attempt,
     wait_exponential,
-    retry_if_exception_type,
 )
 from .utils import logger
 
@@ -39,6 +40,14 @@ def chunk_documents_for_rerank(
         - chunked_documents: List of document chunks (may be more than input)
         - original_doc_indices: Maps each chunk back to its original document index
     """
+    # Reject nonsensical bounds instead of silently coercing them: a
+    # max_tokens < 1 would make every chunk empty and a negative overlap has no
+    # meaning.
+    if max_tokens < 1:
+        raise ValueError(f"max_tokens must be >= 1, got {max_tokens}")
+    if overlap_tokens < 0:
+        raise ValueError(f"overlap_tokens must be >= 0, got {overlap_tokens}")
+
     # Clamp overlap_tokens to ensure the loop always advances
     # If overlap_tokens >= max_tokens, the chunking loop would hang
     if overlap_tokens >= max_tokens:
@@ -171,14 +180,34 @@ def aggregate_chunk_scores(
     return aggregated_results
 
 
-# Rerank 重试策略:端点不可达时避免长时间退避阻塞流式首字
+def _is_transient_rerank_error(exc: BaseException) -> bool:
+    """Whether a rerank call is worth retrying.
+
+    ``aiohttp.ClientResponseError`` covers every HTTP status, so retrying it
+    unconditionally re-sent requests that can never succeed — a 401 from a bad
+    API key, a 400 from a malformed body — burning the retry budget and adding
+    seconds of latency to a streaming response's first token. Only timeouts,
+    connection failures and 5xx/429 are retried here.
+    """
+    if isinstance(exc, asyncio.TimeoutError):
+        return True
+    if isinstance(exc, aiohttp.ClientResponseError):
+        status = getattr(exc, "status", 0) or 0
+        return status == 429 or status >= 500
+    # ``ClientError`` is the umbrella for every transport-level failure
+    # (connection refused/reset, DNS, invalid response, and the
+    # ``ClientConnectionError`` subtree). ``ClientResponseError`` is also a
+    # ClientError, which is why it is matched first above.
+    return isinstance(exc, aiohttp.ClientError)
+
+
+# Rerank 重试策略:端点不可达时避免长时间退避阻塞流式首字。
+# 只重试瞬态错误——永久性 4xx 重试必然失败，只会拖慢首字延迟。
 @retry(
     stop=stop_after_attempt(2),
     wait=wait_exponential(multiplier=1, min=1, max=5),
-    retry=(
-        retry_if_exception_type(aiohttp.ClientError)
-        | retry_if_exception_type(aiohttp.ClientResponseError)
-    ),
+    retry=retry_if_exception(_is_transient_rerank_error),
+    reraise=True,
 )
 async def generic_rerank_api(
     query: str,

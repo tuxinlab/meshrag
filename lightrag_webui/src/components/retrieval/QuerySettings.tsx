@@ -220,7 +220,8 @@ export default function QuerySettings({ onCollapse, getInputQuery, resetSignal }
   return (
     <Card className="flex shrink-0 flex-col w-[280px]">
       <CardHeader className="flex flex-row items-center justify-between px-4 pt-4 pb-2">
-        <CardTitle>{t('retrievePanel.querySettings.parametersTitle')}</CardTitle>
+        {/* A section heading inside a 280px panel, not a page title. */}
+        <CardTitle className="text-base">{t('retrievePanel.querySettings.parametersTitle')}</CardTitle>
         {onCollapse && (
           <Button
             variant="ghost"

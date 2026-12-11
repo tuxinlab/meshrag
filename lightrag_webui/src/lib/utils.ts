@@ -65,3 +65,59 @@ export const createSelectors = <S extends UseBoundStore<StoreApi<object>>>(_stor
 
   return store
 }
+
+/**
+ * Retrieval-weight of a query, in English-equivalent characters.
+ *
+ * Must stay in sync with `lightrag/query_validation.py`: a query needs a weight
+ * of at least 3 to be worth sending to retrieval, and CJK characters count as
+ * two because a two-character Chinese word carries roughly the same signal as a
+ * three-letter English one. Blocks end where Unicode ends them, so every CJK
+ * extension is covered without a per-codepoint table.
+ *
+ * Internal whitespace counts one, exactly as the server counts it. Dropping it
+ * here would let the UI accept a query the server rejects with a 400.
+ */
+const WIDE_RANGES: ReadonlyArray<readonly [number, number]> = [
+  [0x1100, 0x11ff], // Hangul Jamo
+  [0x2e80, 0x33ff], // CJK radicals, Kangxi, symbols, kana, bopomofo, Hangul
+  [0x3400, 0x4dbf], // CJK Unified Ideographs Extension A
+  [0x4e00, 0x9fff], // CJK Unified Ideographs
+  [0xa960, 0xa97f], // Hangul Jamo Extended-A
+  [0xac00, 0xd7ff], // Hangul Syllables and Jamo Extended-B
+  [0xf900, 0xfaff], // CJK Compatibility Ideographs
+  [0xfe30, 0xfe4f], // CJK Compatibility Forms
+  [0xff00, 0xffee], // Halfwidth and Fullwidth Forms
+  [0x16fe0, 0x16fff], // Ideographic Symbols and Punctuation
+  [0x1aff0, 0x1b2ff], // Kana Extended-B/Supplement/Extended-A, Small Kana, Nushu
+  [0x20000, 0x3fffd], // CJK planes 2 and 3 (extensions B-J and future)
+]
+
+export const queryWeight = (text: string): number => {
+  let weight = 0
+  for (const ch of text.trim()) {
+    const code = ch.codePointAt(0) ?? 0
+    const wide = WIDE_RANGES.some(([lo, hi]) => code >= lo && code <= hi)
+    weight += wide ? 2 : 1
+  }
+  return weight
+}
+
+/**
+ * Whether an /auth-status reply lets the UI sign in with the guest token.
+ *
+ * A guest token only proves anything on a server with no protection at all.
+ * When an API key is configured the same token is refused with 403, so
+ * auto-signing-in would drop the user into an app that fails every request;
+ * the login page must collect the key instead.
+ */
+export interface AuthStatusLike {
+  auth_configured: boolean
+  access_token?: string
+  api_key_required?: boolean
+}
+
+export const canAutoGuestLogin = <T extends AuthStatusLike>(
+  status: T
+): status is T & { access_token: string } =>
+  !status.auth_configured && Boolean(status.access_token) && !status.api_key_required

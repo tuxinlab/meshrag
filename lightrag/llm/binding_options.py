@@ -562,7 +562,7 @@ class OpenAILLMOptions(BindingOptions):
         "frequency_penalty": "Penalty for token frequency (-2.0 to 2.0, positive values discourage repetition)",
         "max_completion_tokens": "Maximum number of tokens to generate (optional, leave empty for model default)",
         "presence_penalty": "Penalty for token presence (-2.0 to 2.0, positive values encourage new topics)",
-        "reasoning_effort": "Reasoning effort level for o1 models (low, medium, high)",
+        "reasoning_effort": "Reasoning effort level for o1 models (low, medium, high). For reasoning models served by Ollama this is the thinking switch: none disables thinking",
         "safety_identifier": "Safety identifier for content filtering (optional)",
         "service_tier": "Service tier for API usage (optional)",
         "stop": 'Stop sequences (JSON array of strings, e.g., \'["</s>", "\\n\\n"]\')',

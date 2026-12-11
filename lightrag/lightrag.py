@@ -9,14 +9,16 @@ import time
 import warnings
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
+from collections.abc import Mapping
+from contextlib import asynccontextmanager
 from functools import partial
+from pathlib import Path
 from typing import (
     Any,
     AsyncIterator,
     Awaitable,
     Callable,
     Iterator,
-    cast,
     final,
     Literal,
     Optional,
@@ -25,7 +27,11 @@ from typing import (
     Union,
 )
 from lightrag.prompt import PROMPTS
-from lightrag.exceptions import PipelineCancelledException
+from lightrag.exceptions import (
+    GraphWriteBusyError,
+    PipelineCancelledException,
+    PipelineNotInitializedError,
+)
 from lightrag.constants import (
     DEFAULT_MAX_GLEANING,
     DEFAULT_FORCE_LLM_SUMMARY_ON_MERGE,
@@ -79,7 +85,6 @@ from lightrag.base import (
     DocStatus,
     DocStatusStorage,
     QueryParam,
-    StorageNameSpace,
     StoragesStatus,
     DeletionResult,
     OllamaServerInfos,
@@ -94,6 +99,7 @@ from lightrag.operate import (
     kg_query,
     naive_query,
     rebuild_knowledge_from_chunks,
+    _role_llm_func,
 )
 from lightrag.constants import GRAPH_FIELD_SEP
 from lightrag.utils import (
@@ -113,8 +119,19 @@ from lightrag.utils import (
     subtract_source_ids,
     make_relation_chunk_key,
     normalize_source_ids_limit_method,
+    reject_reasoning_only_answer,
+    strip_inline_reasoning,
+    flush_storages_or_raise,
 )
 from lightrag.types import KnowledgeGraph
+from lightrag.llm_roles import (  # noqa: F401 - mixin base + role types
+    ROLES,
+    ROLE_NAMES,
+    RoleLLMConfig,
+    _RoleLLMState,
+    _RoleLLMMixin,
+    _role_max_async_seed,
+)
 from dotenv import load_dotenv
 
 # use the .env that is inside the current folder
@@ -125,6 +142,12 @@ load_dotenv(dotenv_path=".env", override=False)
 # TODO: TO REMOVE @Yannick
 config = configparser.ConfigParser()
 config.read("config.ini", "utf-8")
+
+# How long an admin graph write waits for the ingestion pipeline to go idle
+# before giving up. A large batch can hold the pipeline for minutes, but a
+# request must not look like a hang, so the gate raises GraphWriteBusyError
+# (retryable) past this point. Override with GRAPH_ADMIN_WAIT_SECONDS.
+DEFAULT_GRAPH_ADMIN_WAIT_SECONDS = 30.0
 
 
 def _chunk_fields_from_status_doc(
@@ -147,6 +170,28 @@ def _chunk_fields_from_status_doc(
         return chunks_list, status_doc.chunks_count
 
     return chunks_list, len(chunks_list)
+
+
+def _prune_graph_paths(value: str | None, removed: str | None) -> str | None:
+    """Drop ``removed`` from a ``<SEP>``-joined graph ``file_path`` attribute.
+
+    ``file_path`` on a node or edge is a ``<SEP>``-joined set of the documents
+    that contributed to it, like ``source_id`` is a set of chunks. When one
+    document goes, its path leaves that set — otherwise the graph keeps
+    advertising a file that is no longer in the knowledge base, and the
+    graph's per-file filter returns entities for a file nobody can open.
+
+    Returns ``None`` when the value should not be touched: no removed path,
+    a value that does not name it, or one that would become empty (an empty
+    ``file_path`` is worse than a stale one; the caller leaves it alone).
+    """
+    if not removed or not value:
+        return None
+    parts = [p for p in str(value).split(GRAPH_FIELD_SEP) if p]
+    if removed not in parts:
+        return None
+    kept = [p for p in parts if p != removed]
+    return GRAPH_FIELD_SEP.join(kept) if kept else None
 
 
 def _friendly_error_msg_for_exception(e: Exception) -> str:
@@ -218,7 +263,7 @@ def _filter_graph_by_file_path(graph: KnowledgeGraph, file_path: str) -> Knowled
 
 @final
 @dataclass
-class LightRAG:
+class LightRAG(_RoleLLMMixin):
     """LightRAG: Simple and Fast Retrieval-Augmented Generation."""
 
     # Directory
@@ -302,6 +347,17 @@ class LightRAG:
     )
     """Maximum number of entity extraction attempts for ambiguous content."""
 
+    entity_extraction_use_json: bool = field(
+        default=get_env_value("ENTITY_EXTRACTION_USE_JSON", False, bool)
+    )
+    """Ask the model for a JSON object instead of the delimiter protocol.
+
+    Rhetorically weaker and open-source models drop fields in the delimiter
+    format far more often than in JSON, and JSON keeps nesting intact. Off by
+    default so existing deployments keep byte-identical prompts; only the
+    response format changes, and either format parses regardless of this flag.
+    """
+
     max_extract_input_tokens: int = field(
         default=get_env_value(
             "MAX_EXTRACT_INPUT_TOKENS", DEFAULT_MAX_EXTRACT_INPUT_TOKENS, int
@@ -369,6 +425,41 @@ class LightRAG:
         - `chunk_order_index` (int): Zero-based index indicating the chunk's order in the document.
 
     Defaults to `chunking_by_token_size` if not specified.
+    """
+
+    chunking_strategy: str = field(
+        default_factory=lambda: os.getenv("CHUNKING_STRATEGY", "F").strip().upper()
+    )
+    """Which built-in chunking strategy to use.
+
+    ``F`` (default) is the original fixed token window. ``P`` is
+    paragraph-semantic: it reads the ``.blocks.jsonl`` sidecar produced by a
+    native parser and splits on document headings, so a chunk never mixes the
+    tail of one section with the head of the next.
+
+    ``P`` degrades to ``F`` for a document with no sidecar, which is what makes
+    this safe to enable per knowledge base: documents already ingested keep
+    their existing chunks, since chunking only runs for new uploads. Changing
+    the strategy does not rewrite stored chunks.
+
+    Only applies when ``chunking_func`` is left at its default; a custom
+    chunking function always wins.
+    """
+
+    role_llm_configs: Any = field(default=None)
+    """Per-role LLM overrides: ``{role_name: RoleLLMConfig | dict}``.
+
+    Roles are ``extract``, ``keyword``, ``query`` and ``vlm``. An entry may set
+    ``func``, ``kwargs``, ``max_async`` and ``timeout``; anything left unset
+    falls back to the base ``llm_model_func`` settings.
+
+    Each role runs behind its own priority queue so extraction cannot starve
+    queries. ``max_async`` defaults to 1 per role — four roles per instance
+    times up to 50 cached knowledge bases would otherwise multiply the
+    effective concurrency fourfold.
+
+    ``None`` (the default) keeps every role on the base function with that
+    conservative limit, so behaviour is unchanged apart from the extra queue.
     """
 
     # Embedding
@@ -566,6 +657,17 @@ class LightRAG:
 
         initialize_share_data()
 
+        # Reject a workspace that would escape ``working_dir`` before any
+        # storage constructor joins it into a path. Every backend builds
+        # ``os.path.join(working_dir, workspace)`` and ``drop_storages``
+        # rmtree's the result, so an unchecked name ("..", "../..", a drive
+        # prefix) would let a caller create or delete directories anywhere the
+        # server process can reach.
+        if self.workspace:
+            from lightrag.utils import validate_workspace
+
+            validate_workspace(self.workspace)
+
         if not os.path.exists(self.working_dir):
             logger.info(f"Creating working directory {self.working_dir}")
             os.makedirs(self.working_dir)
@@ -750,6 +852,11 @@ class LightRAG:
         # Directly use llm_response_cache, don't create a new object
         hashing_kv = self.llm_response_cache
 
+        # Keep the raw provider function for the role layer, which binds its own
+        # hashing_kv and kwargs. The wrapped function below stays as the base
+        # ``llm_model_func`` so every existing call path keeps working.
+        base_llm_func = self.llm_model_func
+
         # Get timeout from LLM model kwargs for dynamic timeout calculation
         self.llm_model_func = priority_limit_async_func_call(
             self.llm_model_max_async,
@@ -763,7 +870,69 @@ class LightRAG:
             )
         )
 
+        # Build the per-role queues. Each role gets its own limiter so a burst
+        # of extraction cannot starve queries (and vice versa). ``max_async``
+        # defaults to 1 per role rather than inheriting the base limit: with
+        # four roles per instance and up to 50 cached knowledge bases,
+        # inheriting would multiply the effective concurrency by four.
+        self._init_role_llm_states(base_llm_func)
+
         self._storages_status = StoragesStatus.CREATED
+
+    def _init_role_llm_states(self, base_llm_func) -> None:
+        """Seed and build the per-role LLM wrappers.
+
+        An explicit ``role_llm_configs`` entry wins; otherwise the role inherits
+        the base function and a conservative concurrency of 1.
+        """
+        user_role_configs = self.role_llm_configs or {}
+        if not isinstance(user_role_configs, Mapping):
+            raise TypeError(
+                "role_llm_configs must be a Mapping or None, got "
+                f"{type(user_role_configs).__name__}"
+            )
+        unknown_roles = [role for role in user_role_configs if role not in ROLE_NAMES]
+        if unknown_roles:
+            raise ValueError(
+                f"Unknown role_llm_configs key(s): "
+                f"{', '.join(repr(r) for r in unknown_roles)}. "
+                f"Valid roles are: {', '.join(sorted(ROLE_NAMES))}"
+            )
+
+        self._role_llm_states: dict[str, _RoleLLMState] = {}
+        # Retired queues are drained by a task each; the set tracks the ones
+        # still running. It is written by the role runtime, so it has to exist
+        # before the first config update.
+        self._retired_llm_queue_cleanup_tasks: set = set()
+        for spec in ROLES:
+            override = user_role_configs.get(spec.name)
+            if override is None:
+                cfg = RoleLLMConfig()
+            elif isinstance(override, RoleLLMConfig):
+                cfg = override
+            elif isinstance(override, Mapping):
+                cfg = RoleLLMConfig(**dict(override))
+            else:
+                raise TypeError(
+                    f"role_llm_configs[{spec.name!r}] must be RoleLLMConfig or "
+                    f"a dict, got {type(override).__name__}"
+                )
+
+            max_async, _ = _role_max_async_seed(spec, user_role_configs)
+            if max_async is None:
+                # Conservative default: one in-flight call per role.
+                max_async = 1
+
+            self._role_llm_states[spec.name] = _RoleLLMState(
+                raw_func=cfg.func or base_llm_func,
+                kwargs=cfg.kwargs,
+                max_async=max_async,
+                timeout=cfg.timeout,
+                metadata=dict(cfg.metadata or {}),
+                model_name=cfg.model_name,
+            )
+
+        self._rebuild_role_llm_funcs()
 
     async def initialize_storages(self):
         """Storage initialization must be called one by one to prevent deadlock"""
@@ -784,23 +953,42 @@ class LightRAG:
 
             await initialize_pipeline_status(workspace=self.workspace)
 
-            for storage in (
-                self.full_docs,
-                self.text_chunks,
-                self.full_entities,
-                self.full_relations,
-                self.entity_chunks,
-                self.relation_chunks,
-                self.entities_vdb,
-                self.relationships_vdb,
-                self.chunks_vdb,
-                self.chunk_entity_relation_graph,
-                self.llm_response_cache,
-                self.doc_status,
-            ):
-                if storage:
-                    # logger.debug(f"Initializing storage: {storage}")
-                    await storage.initialize()
+            initialized_storages = []
+            try:
+                for storage in (
+                    self.full_docs,
+                    self.text_chunks,
+                    self.full_entities,
+                    self.full_relations,
+                    self.entity_chunks,
+                    self.relation_chunks,
+                    self.entities_vdb,
+                    self.relationships_vdb,
+                    self.chunks_vdb,
+                    self.chunk_entity_relation_graph,
+                    self.llm_response_cache,
+                    self.doc_status,
+                ):
+                    if storage:
+                        # logger.debug(f"Initializing storage: {storage}")
+                        await storage.initialize()
+                        initialized_storages.append(storage)
+            except BaseException:
+                # The instance never reaches INITIALIZED, so finalize_storages
+                # would skip it and its caller discards it. What the storages
+                # that did initialize registered in process-wide state -- a
+                # hold on their namespace, an update flag -- has to go now, or
+                # it outlives the instance: the next one attaches to a
+                # namespace nobody is serving instead of reading its file.
+                for storage in reversed(initialized_storages):
+                    try:
+                        await storage.finalize()
+                    except Exception as finalize_error:
+                        logger.warning(
+                            f"Could not release {type(storage).__name__} after an "
+                            f"initialization error: {finalize_error}"
+                        )
+                raise
 
             self._storages_status = StoragesStatus.INITIALIZED
             logger.debug("All storage types initialized")
@@ -1512,6 +1700,7 @@ class LightRAG:
         file_paths: str | list[str] | None = None,
         track_id: str | None = None,
         overwrite: bool = False,
+        sidecars: dict[str, str] | None = None,
     ) -> str:
         """
         Pipeline for Processing Documents
@@ -1530,6 +1719,8 @@ class LightRAG:
                 dup-FAILED 记录；设为 True：检测到内容重复时先删除旧文档（含其 chunks/
                 实体/关系）再重新入队，用于"文件名不同但内容相同"的覆盖场景。删除未成功
                 （如 pipeline 繁忙）时回退到 dup 记录。
+            sidecars: 可选，file_path → sidecar 位置的映射。带 sidecar 的文档在
+                启用 P 分块时会按标题切分；缺失则回退到固定窗口分块。
 
         Returns:
             str: tracking ID for monitoring processing status
@@ -1591,6 +1782,11 @@ class LightRAG:
                 compute_mdhash_id(content, prefix="doc-"): {
                     "content": content,
                     "file_path": path,
+                    **(
+                        {"sidecar_location": sidecars[path]}
+                        if sidecars and path in sidecars
+                        else {}
+                    ),
                 }
                 for content, path in unique_content_with_paths.items()
             }
@@ -1721,11 +1917,19 @@ class LightRAG:
             return
 
         # 4. Store document content in full_docs and status in doc_status
-        #    Store full document content separately
+        #    Store full document content separately.
+        #    ``sidecar_location`` is carried through (when the caller supplied
+        #    one) so paragraph-semantic chunking can find the parsed blocks.
+        #    It is absent for raw text, and the chunker degrades to F then.
         full_docs_data = {
             doc_id: {
                 "content": contents[doc_id]["content"],
                 "file_path": contents[doc_id]["file_path"],
+                **(
+                    {"sidecar_location": contents[doc_id]["sidecar_location"]}
+                    if contents[doc_id].get("sidecar_location")
+                    else {}
+                ),
             }
             for doc_id in new_docs.keys()
         }
@@ -2304,15 +2508,73 @@ class LightRAG:
                                 )
                             content = content_data["content"]
 
-                            # Call chunking function, supporting both sync and async implementations
-                            chunking_result = self.chunking_func(
-                                self.tokenizer,
-                                content,
-                                split_by_character,
-                                split_by_character_only,
-                                self.chunk_overlap_token_size,
-                                self.chunk_token_size,
-                            )
+                            # Call chunking function, supporting both sync and async implementations.
+                            # ``P`` (paragraph-semantic) needs the parsed sidecar and falls
+                            # back to ``F`` when this document has none — so a KB that only
+                            # contains raw text behaves exactly as before.
+                            strategy = (self.chunking_strategy or "F").upper()
+                            chunking_result: Any = None
+                            if strategy == "V":
+                                # Semantic vector chunking: places breakpoints
+                                # where adjacent sentences diverge in embedding
+                                # space, so a chunk boundary falls on a topic
+                                # change rather than a token count. Falls back to
+                                # F when no embedder is available, which keeps a
+                                # misconfigured deployment working.
+                                if self.embedding_func is not None:
+                                    try:
+                                        from lightrag.chunker.semantic_vector import (
+                                            chunking_by_semantic_vector,
+                                        )
+
+                                        chunking_result = await chunking_by_semantic_vector(
+                                            self.tokenizer,
+                                            content,
+                                            self.chunk_token_size,
+                                            embedding_func=self.embedding_func,
+                                            embedding_batch_num=self.embedding_batch_num,
+                                        )
+                                    except Exception as e:
+                                        logger.warning(
+                                            f"Semantic (V) chunking failed for "
+                                            f"{file_path}, falling back to F: {e}"
+                                        )
+                                        chunking_result = None
+                                else:
+                                    logger.warning(
+                                        f"Chunking strategy V needs an embedding "
+                                        f"function; falling back to F for {file_path}"
+                                    )
+                            elif strategy == "P":
+                                sidecar_location = (content_data or {}).get(
+                                    "sidecar_location"
+                                )
+                                blocks_path = self._resolve_sidecar_blocks_path(
+                                    sidecar_location
+                                )
+                                if blocks_path is not None:
+                                    from lightrag.chunker.paragraph_semantic import (
+                                        chunking_by_paragraph_semantic,
+                                    )
+
+                                    chunking_result = chunking_by_paragraph_semantic(
+                                        self.tokenizer,
+                                        content,
+                                        self.chunk_token_size,
+                                        blocks_path=str(blocks_path),
+                                        chunk_overlap_token_size=self.chunk_overlap_token_size,
+                                        doc_id=doc_id,
+                                    )
+
+                            if chunking_result is None:
+                                chunking_result = self.chunking_func(
+                                    self.tokenizer,
+                                    content,
+                                    split_by_character,
+                                    split_by_character_only,
+                                    self.chunk_overlap_token_size,
+                                    self.chunk_token_size,
+                                )
 
                             # If result is awaitable, await to get actual result
                             if inspect.isawaitable(chunking_result):
@@ -2518,7 +2780,7 @@ class LightRAG:
                                     knowledge_graph_inst=self.chunk_entity_relation_graph,
                                     entity_vdb=self.entities_vdb,
                                     relationships_vdb=self.relationships_vdb,
-                                    global_config=asdict(self),
+                                    global_config=self._build_global_config(),
                                     full_entities_storage=self.full_entities,
                                     full_relations_storage=self.full_relations,
                                     doc_id=doc_id,
@@ -2535,8 +2797,28 @@ class LightRAG:
                                 # Record processing end time
                                 processing_end_time = int(time.time())
 
-                                await self.doc_status.upsert(
-                                    {
+                                # Check for cancellation before persisting data
+                                # 删除暂停优先，并保留 request_pending 以便删除后恢复解析
+                                async with pipeline_status_lock:
+                                    if pipeline_status.get("deletion_pending", False):
+                                        pipeline_status["request_pending"] = True
+                                        raise PipelineCancelledException(
+                                            "High priority deletion pending"
+                                        )
+                                    if pipeline_status.get(
+                                        "cancellation_requested", False
+                                    ):
+                                        raise PipelineCancelledException(
+                                            "User cancelled"
+                                        )
+
+                                # Commit the stores, THEN mark the document
+                                # PROCESSED. The status write persists
+                                # immediately, so writing it first made the
+                                # document look finished even when the graph
+                                # commit was declined or failed.
+                                await self._insert_done(
+                                    deferred_doc_status={
                                         doc_id: {
                                             "status": DocStatus.PROCESSED,
                                             "chunks_count": len(chunks),
@@ -2556,24 +2838,6 @@ class LightRAG:
                                         }
                                     }
                                 )
-
-                                # Check for cancellation before persisting data
-                                # 删除暂停优先，并保留 request_pending 以便删除后恢复解析
-                                async with pipeline_status_lock:
-                                    if pipeline_status.get("deletion_pending", False):
-                                        pipeline_status["request_pending"] = True
-                                        raise PipelineCancelledException(
-                                            "High priority deletion pending"
-                                        )
-                                    if pipeline_status.get(
-                                        "cancellation_requested", False
-                                    ):
-                                        raise PipelineCancelledException(
-                                            "User cancelled"
-                                        )
-
-                                # Call _insert_done after processing each file
-                                await self._insert_done()
 
                                 async with pipeline_status_lock:
                                     log_message = f"Completed processing file {current_file_number}/{total_files}: {file_path}"
@@ -2753,7 +3017,7 @@ class LightRAG:
         try:
             chunk_results = await extract_entities(
                 chunk,
-                global_config=asdict(self),
+                global_config=self._build_global_config(),
                 pipeline_status=pipeline_status,
                 pipeline_status_lock=pipeline_status_lock,
                 llm_response_cache=self.llm_response_cache,
@@ -2769,11 +3033,32 @@ class LightRAG:
             raise e
 
     async def _insert_done(
-        self, pipeline_status=None, pipeline_status_lock=None
+        self,
+        pipeline_status=None,
+        pipeline_status_lock=None,
+        *,
+        deferred_doc_status: dict[str, dict] | None = None,
     ) -> None:
-        tasks = [
-            cast(StorageNameSpace, storage_inst).index_done_callback()
-            for storage_inst in [  # type: ignore
+        """Commit every storage, then (optionally) the document status row.
+
+        Raises when any storage did not make its commit durable. The callers
+        rely on that: the pipeline sends the document down its FAILED path, so
+        a later reprocess re-extracts and re-writes it — the only route by
+        which the unpublished work comes back.
+
+        ``deferred_doc_status`` exists because ``JsonDocStatusStorage.upsert``
+        writes to disk immediately (its own ``index_done_callback`` runs inside
+        the call). Writing PROCESSED before this flush therefore made the
+        status durable while the graph might still fail to commit, which is the
+        state this whole check exists to prevent. The pipeline passes the row
+        here and it is written only after every store landed.
+        """
+        # Raises when any storage did not make its commit durable. The
+        # callers rely on that: the pipeline sends the document down its
+        # FAILED path, so a later reprocess re-extracts and re-writes it —
+        # the only route by which the unpublished work comes back.
+        await flush_storages_or_raise(
+            [  # type: ignore
                 self.full_docs,
                 self.doc_status,
                 self.text_chunks,
@@ -2787,9 +3072,11 @@ class LightRAG:
                 self.chunks_vdb,
                 self.chunk_entity_relation_graph,
             ]
-            if storage_inst is not None
-        ]
-        await asyncio.gather(*tasks)
+        )
+
+        if deferred_doc_status:
+            # Every store is durable now, so the status may follow it.
+            await self.doc_status.upsert(deferred_doc_status)
 
         log_message = "In memory DB persist to disk"
         logger.info(log_message)
@@ -2810,8 +3097,30 @@ class LightRAG:
         custom_kg: dict[str, Any],
         full_doc_id: str = None,
     ) -> None:
+        # Same single-writer gate as the other admin graph writers: this path
+        # also mutates the graph outside the ingestion pipeline.
+        async with self._admin_write_gate("ainsert_custom_kg"):
+            await self._ainsert_custom_kg_locked(custom_kg, full_doc_id)
+
+    async def _ainsert_custom_kg_locked(
+        self,
+        custom_kg: dict[str, Any],
+        full_doc_id: str = None,
+    ) -> None:
         update_storage = False
         try:
+            # Validate before the first write: a self-loop is refused by the
+            # same rule as manual relation creation, and refusing up front
+            # leaves nothing half-inserted to roll back.
+            from lightrag.utils_graph import _reject_self_loop_relation
+
+            for relationship_data in custom_kg.get("relationships", []):
+                _reject_self_loop_relation(
+                    relationship_data.get("src_id"),
+                    relationship_data.get("tgt_id"),
+                    operation="insert",
+                )
+
             # Insert chunks into vector storage
             all_chunks_data: dict[str, dict[str, str]] = {}
             chunk_to_source_map: dict[str, str] = {}
@@ -3168,7 +3477,9 @@ class LightRAG:
             actual data is nested under the 'data' field, with 'status' and 'message'
             fields at the top level.
         """
-        global_config = asdict(self)
+        # Carries the role callables; a plain asdict() snapshot omits them, so
+        # keyword extraction inside the query would fall back to the base model.
+        global_config = self._build_global_config()
 
         # Create a copy of param to avoid modifying the original
         data_param = QueryParam(
@@ -3290,7 +3601,10 @@ class LightRAG:
         """
         logger.debug(f"[aquery_llm] Query param: {param}")
 
-        global_config = asdict(self)
+        # Must carry the role callables: keyword extraction and answer
+        # generation each resolve their role from this mapping, and a plain
+        # asdict() snapshot omits them, silently falling back to the base model.
+        global_config = self._build_global_config()
 
         try:
             query_result = None
@@ -3320,8 +3634,13 @@ class LightRAG:
                     on_progress=on_progress,
                 )
             elif param.mode == "bypass":
-                # Bypass mode: directly use LLM without knowledge retrieval
-                use_llm_func = param.model_func or global_config["llm_model_func"]
+                # Bypass mode: directly use LLM without knowledge retrieval.
+                # Answering is the query role's job, so a QUERY_LLM_MODEL
+                # override applies here too; reading the base function directly
+                # silently ignored it. Same selection as the retrieval paths.
+                use_llm_func = param.model_func or _role_llm_func(
+                    global_config, "query"
+                )
                 # Apply higher priority (8) to entity/relation summary tasks
                 use_llm_func = partial(use_llm_func, _priority=8)
 
@@ -3333,7 +3652,15 @@ class LightRAG:
                     enable_cot=True,
                     stream=param.stream,
                 )
-                if type(response) is str:
+                # A reasoning trace with no answer is a failed generation.
+                reject_reasoning_only_answer(response)
+                # Strip a trace the model put inline in its content; it is
+                # thinking out loud, not part of the answer.
+                response = strip_inline_reasoning(response)
+                # isinstance, not exact type: a truncated non-streaming
+                # response arrives as TruncatedResponse (a str subclass) and must
+                # not be misclassified as a streaming iterator.
+                if isinstance(response, str):
                     if on_progress:
                         await on_progress("retrieval_done", {"status": "bypass"})
                     return {
@@ -3404,13 +3731,21 @@ class LightRAG:
             return raw_data
 
         except Exception as e:
-            logger.error(f"Query failed: {e}")
+            # Some transport-level exceptions carry no message at all (a bare
+            # ``aiohttp.ServerDisconnectedError()``, for instance). Reporting
+            # "Query failed: " leaves the operator with nothing to act on, so
+            # fall back to the exception type in that case.
+            detail = str(e).strip() or type(e).__name__
+            logger.error(f"Query failed: {detail}", exc_info=True)
             # Return error response
             return {
                 "status": "failure",
-                "message": f"Query failed: {str(e)}",
+                "message": f"Query failed: {detail}",
                 "data": {},
-                "metadata": {},
+                "metadata": {
+                    "failure_reason": "exception",
+                    "error_type": type(e).__name__,
+                },
                 "llm_response": {
                     "content": None,
                     "response_iterator": None,
@@ -3651,6 +3986,8 @@ class LightRAG:
             # 1. Get the document status and related data
             doc_status_data = await self.doc_status.get_by_id(doc_id)
             file_path = doc_status_data.get("file_path") if doc_status_data else None
+            # The document whose contribution the graph attributes must lose.
+            removed_file_path = file_path
             if not doc_status_data:
                 logger.warning(f"Document {doc_id} not found")
                 return DeletionResult(
@@ -3885,6 +4222,29 @@ class LightRAG:
                     elif remaining_sources != existing_sources:
                         entities_to_rebuild[node_label] = remaining_sources
                         entity_chunk_updates[node_label] = remaining_sources
+                        # The graph attribute has to lose the deleted chunks
+                        # too. ``_merge_nodes_then_upsert`` merges a rebuild
+                        # against BOTH the node's ``source_id`` and the
+                        # tracking row, so a stale attribute puts the deleted
+                        # chunk straight back and every later merge carries
+                        # a reference to a chunk that no longer exists.
+                        surviving = [
+                            source
+                            for source in (node_data.get("source_id") or "").split(
+                                GRAPH_FIELD_SEP
+                            )
+                            if source and source in remaining_sources
+                        ]
+                        updated_node = dict(node_data)
+                        updated_node["source_id"] = GRAPH_FIELD_SEP.join(surviving)
+                        surviving_paths = _prune_graph_paths(
+                            node_data.get("file_path"), removed_file_path
+                        )
+                        if surviving_paths is not None:
+                            updated_node["file_path"] = surviving_paths
+                        await self.chunk_entity_relation_graph.upsert_node(
+                            node_label, updated_node
+                        )
                     else:
                         logger.info(f"Untouch entity: {node_label}")
 
@@ -3946,6 +4306,26 @@ class LightRAG:
                     elif remaining_sources != existing_sources:
                         relationships_to_rebuild[edge_tuple] = remaining_sources
                         relation_chunk_updates[edge_tuple] = remaining_sources
+                        # Same reason as for nodes: the edge's own attribute
+                        # feeds the next merge, so it has to lose the deleted
+                        # chunks here as well.
+                        surviving = [
+                            source
+                            for source in (edge_data.get("source_id") or "").split(
+                                GRAPH_FIELD_SEP
+                            )
+                            if source and source in remaining_sources
+                        ]
+                        updated_edge = dict(edge_data)
+                        updated_edge["source_id"] = GRAPH_FIELD_SEP.join(surviving)
+                        surviving_paths = _prune_graph_paths(
+                            edge_data.get("file_path"), removed_file_path
+                        )
+                        if surviving_paths is not None:
+                            updated_edge["file_path"] = surviving_paths
+                        await self.chunk_entity_relation_graph.upsert_edge(
+                            src, tgt, updated_edge
+                        )
                     else:
                         logger.info(f"Untouch relation: {edge_tuple}")
 
@@ -4160,7 +4540,7 @@ class LightRAG:
                         relationships_vdb=self.relationships_vdb,
                         text_chunks_storage=self.text_chunks,
                         llm_response_cache=self.llm_response_cache,
-                        global_config=asdict(self),
+                        global_config=self._build_global_config(),
                         pipeline_status=pipeline_status,
                         pipeline_status_lock=pipeline_status_lock,
                         entity_chunks_storage=self.entity_chunks,
@@ -4265,6 +4645,195 @@ class LightRAG:
                     pipeline_status["history_messages"].append(completion_msg)
                     logger.info(completion_msg)
 
+    def _resolve_sidecar_blocks_path(self, sidecar_location: str | None):
+        """Locate ``*.blocks.jsonl`` from a stored ``sidecar_location``.
+
+        Accepts a ``file:`` URI (what the sidecar writer records) or a plain
+        filesystem path. Returns ``None`` when the location is absent or the
+        directory does not hold a blocks file, which makes the caller fall back
+        to fixed-window chunking instead of failing the document.
+        """
+        if not sidecar_location:
+            return None
+        try:
+            from urllib.parse import unquote, urlparse
+
+            text = str(sidecar_location).strip()
+            parsed = urlparse(text)
+            if parsed.scheme == "file":
+                raw = unquote(parsed.path)
+                # Windows: "/C:/dir" -> "C:/dir"; keep UNC paths intact.
+                if raw.startswith("/") and len(raw) > 2 and raw[2] == ":":
+                    raw = raw[1:]
+                directory = Path(raw)
+            else:
+                directory = Path(text)
+
+            candidates = sorted(directory.glob("*.blocks.jsonl"))
+            if candidates:
+                return candidates[0]
+            # Fall back to a direct file reference.
+            if directory.is_file():
+                return directory
+        except Exception as e:
+            logger.warning(
+                f"[{self.workspace}] Could not resolve sidecar location "
+                f"{sidecar_location!r}: {e}"
+            )
+        return None
+
+    def _build_global_config(self) -> dict:
+        """Snapshot the instance into the dict the pipeline and parsers read.
+
+        Two things are injected that ``asdict`` cannot represent:
+
+        * ``role_llm_funcs`` — the per-role wrapped callables. Parsers reach the
+          extract role through this (DOCX smart-heading judgment), and it lives
+          in ``_role_llm_states`` rather than as a dataclass field because it
+          holds live queues that must never be deep-copied.
+        * ``addon_params`` — kept as the live mapping, since the pipeline reads
+          ``language``/``entity_types`` from it.
+        """
+        global_config = asdict(self)
+        # asdict turns the EmbeddingFunc into a plain dict; keep the callable.
+        global_config["embedding_func"] = self.embedding_func
+        # Same for the LLM callables, which asdict would stringify.
+        global_config["llm_model_func"] = self.llm_model_func
+        global_config["rerank_model_func"] = self.rerank_model_func
+        global_config["chunking_func"] = self.chunking_func
+
+        states = getattr(self, "_role_llm_states", None) or {}
+        global_config["role_llm_funcs"] = {
+            spec.name: (states[spec.name].wrapped if spec.name in states else None)
+            for spec in ROLES
+        }
+        global_config["addon_params"] = dict(self.addon_params or {})
+        return global_config
+
+    def _admin_write_gate_required(self) -> bool:
+        """Whether admin graph writes need serialization on this instance.
+
+        True only for a graph backend that keeps the whole graph in process
+        memory and commits it as one unit (``requires_single_writer``, i.e.
+        NetworkXStorage). Such a backend loses in-memory mutations whenever a
+        peer commit triggers a reload, so an admin write and the ingestion
+        pipeline must not overlap. Server-backed stores have row/transaction
+        level concurrency of their own and need no gate.
+        """
+        graph = getattr(self, "chunk_entity_relation_graph", None)
+        return bool(getattr(graph, "requires_single_writer", False))
+
+    @staticmethod
+    def _admin_gate_wait_seconds() -> float:
+        """Read the admin-gate wait budget from the environment at call time."""
+        from lightrag.utils import get_env_value
+
+        return get_env_value(
+            "GRAPH_ADMIN_WAIT_SECONDS", DEFAULT_GRAPH_ADMIN_WAIT_SECONDS, float
+        )
+
+    @asynccontextmanager
+    async def _admin_write_gate(self, operation: str):
+        """Serialize an admin graph write against its peers and the pipeline.
+
+        Wraps the body of every public admin graph writer. A no-op unless
+        ``_admin_write_gate_required()``.
+
+        The failure this prevents (upstream #3899): the pipeline merges a batch
+        into the in-memory graph and commits at the end; an admin edit that
+        commits in between makes the pipeline's next read reload from disk,
+        silently dropping the merge it had already applied — leaving documents
+        PROCESSED with entities missing. Two concurrent admin writes have the
+        same shape.
+
+        Lock order is ``admin lock`` then ``pipeline busy``, matching the rest of
+        the codebase, and the admin lock is released by the context manager even
+        on cancellation so a cancelled request cannot wedge the pipeline.
+        """
+        if not self._admin_write_gate_required():
+            yield
+            return
+
+        from lightrag.kg.shared_storage import (
+            get_namespace_data,
+            get_namespace_lock,
+        )
+
+        admin_lock = get_namespace_lock("graph_admin_write", workspace=self.workspace)
+        pipeline_status_lock = get_namespace_lock(
+            "pipeline_status", workspace=self.workspace
+        )
+
+        async with admin_lock:
+            logger.debug(
+                f"[{self.workspace}] Admin graph write '{operation}' holds the "
+                f"single-writer gate"
+            )
+            # The admin lock only serialises admin writers against each other.
+            # The ingestion pipeline never takes it, so without this second
+            # wait an admin commit can still land between a pipeline batch's
+            # merge and its commit — the very interleaving described above.
+            # Hold the admin lock while waiting so two admin writes cannot
+            # both queue up and then run back-to-back into a fresh batch.
+            #
+            # A workspace whose pipeline_status was never initialised cannot
+            # have a pipeline running, so there is nothing to wait for. This
+            # matters for embedded callers and tests that use the graph without
+            # ever starting the ingestion pipeline: blocking there would fail
+            # every admin write after the wait budget for no reason.
+            try:
+                pipeline_status = await get_namespace_data(
+                    "pipeline_status", workspace=self.workspace
+                )
+            except PipelineNotInitializedError:
+                pipeline_status = None
+
+            waited = False
+            waited_seconds = 0.0
+            while pipeline_status is not None:
+                async with pipeline_status_lock:
+                    busy = bool(pipeline_status.get("busy"))
+                if not busy:
+                    break
+                if waited_seconds >= self._admin_gate_wait_seconds():
+                    # A large ingestion run can hold the pipeline for minutes.
+                    # Blocking the request indefinitely would look like a hang,
+                    # so give up with a retryable error instead of mutating the
+                    # graph underneath a running batch.
+                    raise GraphWriteBusyError(
+                        f"Knowledge graph is busy with ingestion; retry "
+                        f"'{operation}' once it finishes (waited "
+                        f"{waited_seconds:.0f}s)"
+                    )
+                if not waited:
+                    waited = True
+                    logger.info(
+                        f"[{self.workspace}] Admin graph write '{operation}' is "
+                        f"waiting for the ingestion pipeline to finish before "
+                        f"touching the graph"
+                    )
+                await asyncio.sleep(0.2)
+                waited_seconds += 0.2
+            try:
+                yield
+            except BaseException:
+                # The operation died without publishing. Its in-memory mutations
+                # are unowned, so refuse to let a later commit publish them.
+                discard = getattr(
+                    self.chunk_entity_relation_graph,
+                    "discard_uncommitted_mutations",
+                    None,
+                )
+                if discard is not None:
+                    try:
+                        discard(f"cancellation during {operation}")
+                    except Exception as discard_error:  # pragma: no cover - defensive
+                        logger.warning(
+                            f"[{self.workspace}] Failed to discard uncommitted "
+                            f"graph mutations after {operation}: {discard_error}"
+                        )
+                raise
+
     async def adelete_by_entity(self, entity_name: str) -> DeletionResult:
         """Asynchronously delete an entity and all its relationships.
 
@@ -4276,12 +4845,13 @@ class LightRAG:
         """
         from lightrag.utils_graph import adelete_by_entity
 
-        return await adelete_by_entity(
-            self.chunk_entity_relation_graph,
-            self.entities_vdb,
-            self.relationships_vdb,
-            entity_name,
-        )
+        async with self._admin_write_gate("adelete_by_entity"):
+            return await adelete_by_entity(
+                self.chunk_entity_relation_graph,
+                self.entities_vdb,
+                self.relationships_vdb,
+                entity_name,
+            )
 
     def delete_by_entity(self, entity_name: str) -> DeletionResult:
         """Synchronously delete an entity and all its relationships.
@@ -4309,12 +4879,13 @@ class LightRAG:
         """
         from lightrag.utils_graph import adelete_by_relation
 
-        return await adelete_by_relation(
-            self.chunk_entity_relation_graph,
-            self.relationships_vdb,
-            source_entity,
-            target_entity,
-        )
+        async with self._admin_write_gate("adelete_by_relation"):
+            return await adelete_by_relation(
+                self.chunk_entity_relation_graph,
+                self.relationships_vdb,
+                source_entity,
+                target_entity,
+            )
 
     def delete_by_relation(
         self, source_entity: str, target_entity: str
@@ -4404,17 +4975,18 @@ class LightRAG:
         """
         from lightrag.utils_graph import aedit_entity
 
-        return await aedit_entity(
-            self.chunk_entity_relation_graph,
-            self.entities_vdb,
-            self.relationships_vdb,
-            entity_name,
-            updated_data,
-            allow_rename,
-            allow_merge,
-            self.entity_chunks,
-            self.relation_chunks,
-        )
+        async with self._admin_write_gate("aedit_entity"):
+            return await aedit_entity(
+                self.chunk_entity_relation_graph,
+                self.entities_vdb,
+                self.relationships_vdb,
+                entity_name,
+                updated_data,
+                allow_rename,
+                allow_merge,
+                self.entity_chunks,
+                self.relation_chunks,
+            )
 
     def edit_entity(
         self,
@@ -4446,15 +5018,16 @@ class LightRAG:
         """
         from lightrag.utils_graph import aedit_relation
 
-        return await aedit_relation(
-            self.chunk_entity_relation_graph,
-            self.entities_vdb,
-            self.relationships_vdb,
-            source_entity,
-            target_entity,
-            updated_data,
-            self.relation_chunks,
-        )
+        async with self._admin_write_gate("aedit_relation"):
+            return await aedit_relation(
+                self.chunk_entity_relation_graph,
+                self.entities_vdb,
+                self.relationships_vdb,
+                source_entity,
+                target_entity,
+                updated_data,
+                self.relation_chunks,
+            )
 
     def edit_relation(
         self, source_entity: str, target_entity: str, updated_data: dict[str, Any]
@@ -4480,13 +5053,14 @@ class LightRAG:
         """
         from lightrag.utils_graph import acreate_entity
 
-        return await acreate_entity(
-            self.chunk_entity_relation_graph,
-            self.entities_vdb,
-            self.relationships_vdb,
-            entity_name,
-            entity_data,
-        )
+        async with self._admin_write_gate("acreate_entity"):
+            return await acreate_entity(
+                self.chunk_entity_relation_graph,
+                self.entities_vdb,
+                self.relationships_vdb,
+                entity_name,
+                entity_data,
+            )
 
     def create_entity(
         self, entity_name: str, entity_data: dict[str, Any]
@@ -4511,14 +5085,15 @@ class LightRAG:
         """
         from lightrag.utils_graph import acreate_relation
 
-        return await acreate_relation(
-            self.chunk_entity_relation_graph,
-            self.entities_vdb,
-            self.relationships_vdb,
-            source_entity,
-            target_entity,
-            relation_data,
-        )
+        async with self._admin_write_gate("acreate_relation"):
+            return await acreate_relation(
+                self.chunk_entity_relation_graph,
+                self.entities_vdb,
+                self.relationships_vdb,
+                source_entity,
+                target_entity,
+                relation_data,
+            )
 
     def create_relation(
         self, source_entity: str, target_entity: str, relation_data: dict[str, Any]
@@ -4557,17 +5132,18 @@ class LightRAG:
         """
         from lightrag.utils_graph import amerge_entities
 
-        return await amerge_entities(
-            self.chunk_entity_relation_graph,
-            self.entities_vdb,
-            self.relationships_vdb,
-            source_entities,
-            target_entity,
-            merge_strategy,
-            target_entity_data,
-            self.entity_chunks,
-            self.relation_chunks,
-        )
+        async with self._admin_write_gate("amerge_entities"):
+            return await amerge_entities(
+                self.chunk_entity_relation_graph,
+                self.entities_vdb,
+                self.relationships_vdb,
+                source_entities,
+                target_entity,
+                merge_strategy,
+                target_entity_data,
+                self.entity_chunks,
+                self.relation_chunks,
+            )
 
     def merge_entities(
         self,

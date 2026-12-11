@@ -328,3 +328,153 @@ async def test_validate_and_fix_consistency_preserves_chunks_on_reset(tmp_path):
         assert inferred_count_reset.get("chunks_count") is None
     finally:
         await rag.finalize_storages()
+
+
+@pytest.mark.offline
+@pytest.mark.asyncio
+async def test_deleting_a_document_prunes_its_chunks_from_shared_graph_attributes(
+    tmp_path,
+):
+    """A surviving node must stop citing chunks of the document being deleted.
+
+    The deletion already pruned ``entity_chunks`` / ``relation_chunks``, but
+    the graph node's own ``source_id`` kept the deleted chunk. Every merge
+    takes that attribute as an existing source (``_merge_nodes_then_upsert``
+    merges the attribute AND the tracking row), so the deleted chunk came
+    back into the node — and with it a reference to text that no longer
+    exists — on the next ingestion.
+    """
+    import numpy as np
+
+    from lightrag.base import DocStatus
+    from lightrag.lightrag import LightRAG
+    from lightrag.utils import EmbeddingFunc, Tokenizer
+
+    class _Tok:
+        def encode(self, content):
+            return [ord(c) for c in content]
+
+        def decode(self, tokens):
+            return "".join(chr(t) for t in tokens)
+
+    async def _embed(texts, **_):
+        return np.ones((len(texts), 8), dtype=np.float32)
+
+    async def _llm(*args, **kwargs):
+        return "ok"
+
+    rag = LightRAG(
+        working_dir=str(tmp_path / "rag"),
+        workspace="prune-attributes",
+        llm_model_func=_llm,
+        embedding_func=EmbeddingFunc(
+            embedding_dim=8, max_token_size=8192, func=_embed, model_name="m"
+        ),
+        tokenizer=Tokenizer("t", _Tok()),
+        max_parallel_insert=1,
+    )
+    await rag.initialize_storages()
+    try:
+        graph = rag.chunk_entity_relation_graph
+        kept_chunk, dropped_chunk = "chunk-keep", "chunk-drop"
+        await graph.upsert_node(
+            "共享实体",
+            {
+                "entity_id": "共享实体",
+                "description": "出现在两份文档里。",
+                "source_id": f"{kept_chunk}<SEP>{dropped_chunk}",
+                "file_path": "keep.txt<SEP>drop.txt",
+            },
+        )
+        await graph.upsert_node(
+            "只属于被删文档",
+            {
+                "entity_id": "只属于被删文档",
+                "description": "只出现一次。",
+                "source_id": dropped_chunk,
+                "file_path": "drop.txt",
+            },
+        )
+        await graph.upsert_edge(
+            "共享实体",
+            "只属于被删文档",
+            {
+                "description": "共享实体与只属于被删文档相关。",
+                "source_id": f"{kept_chunk}<SEP>{dropped_chunk}",
+                "file_path": "keep.txt<SEP>drop.txt",
+                "weight": 1.0,
+            },
+        )
+
+        doc_id = "doc-drop"
+        await rag.doc_status.upsert(
+            {
+                doc_id: {
+                    "status": DocStatus.PROCESSED.value,
+                    "content_summary": "drop",
+                    "content_length": 4,
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                    "updated_at": "2026-01-01T00:00:00+00:00",
+                    "file_path": "drop.txt",
+                    "chunks_list": [dropped_chunk],
+                    "chunks_count": 1,
+                    "track_id": "t",
+                }
+            }
+        )
+        await rag.text_chunks.upsert(
+            {
+                dropped_chunk: {
+                    "content": "被删的文本",
+                    "full_doc_id": doc_id,
+                    "tokens": 4,
+                }
+            }
+        )
+        await rag.full_entities.upsert(
+            {doc_id: {"entity_names": ["共享实体", "只属于被删文档"], "count": 2}}
+        )
+        await rag.full_relations.upsert(
+            {
+                doc_id: {
+                    "relation_pairs": [["共享实体", "只属于被删文档"]],
+                    "count": 1,
+                }
+            }
+        )
+        await rag.entity_chunks.upsert(
+            {
+                "共享实体": {"chunk_ids": [kept_chunk, dropped_chunk], "count": 2},
+                "只属于被删文档": {"chunk_ids": [dropped_chunk], "count": 1},
+            }
+        )
+        await rag.relation_chunks.upsert(
+            {
+                "共享实体<SEP>只属于被删文档": {
+                    "chunk_ids": [kept_chunk, dropped_chunk],
+                    "count": 2,
+                }
+            }
+        )
+        await rag._insert_done()
+
+        result = await rag.adelete_by_doc_id(doc_id)
+        assert result.status == "success", result.message
+
+        shared = await graph.get_node("共享实体")
+        assert shared is not None, "the shared entity must survive"
+        assert shared["source_id"] == kept_chunk, shared["source_id"]
+        assert shared["file_path"] == "keep.txt", shared["file_path"]
+
+        assert await graph.get_node("只属于被删文档") is None
+        assert not await graph.has_edge("共享实体", "只属于被删文档")
+
+        # What a later merge reads is now clean too.
+        stored = await rag.entity_chunks.get_by_id("共享实体")
+        assert stored is None or dropped_chunk not in stored["chunk_ids"]
+
+        on_disk = await graph.get_all_nodes()
+        shared_on_disk = next(n for n in on_disk if n["id"] == "共享实体")
+        assert shared_on_disk["source_id"] == kept_chunk
+    finally:
+        await rag.finalize_storages()

@@ -3,8 +3,15 @@ import * as DialogPrimitive from '@radix-ui/react-dialog'
 import { X } from 'lucide-react'
 
 import { cn } from '@/lib/utils'
+import { useReleaseStaleScrollLock } from './useReleaseStaleScrollLock'
 
-const Dialog = DialogPrimitive.Root
+const Dialog = ({
+  open,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof DialogPrimitive.Root>) => {
+  useReleaseStaleScrollLock(open)
+  return <DialogPrimitive.Root open={open} {...props} />
+}
 
 const DialogTrigger = DialogPrimitive.Trigger
 

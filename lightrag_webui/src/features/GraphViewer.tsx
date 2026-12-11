@@ -134,9 +134,18 @@ const GraphViewer = () => {
   useEffect(() => {
     // Detect theme change
     const isThemeChange = prevTheme.current && prevTheme.current !== theme
+    const previousTheme = prevTheme.current
+    // Remember the theme just handled. Without this the ref kept the very first
+    // theme, so every later switch compared against a stale value.
+    prevTheme.current = theme
     if (isThemeChange) {
+      // Suppress interaction briefly while sigma rebuilds with the new palette.
+      // This is genuine external synchronisation (a timer against the WebGL
+      // renderer), not derived state, so an effect is the right place; the flag
+      // only gates pointer events and cannot feed back into `theme`.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setIsThemeSwitching(true)
-      console.log('Theme switching detected:', prevTheme.current, '->', theme)
+      console.log('Theme switching detected:', previousTheme, '->', theme)
 
       // Reset theme switching state after a short delay
       const timer = setTimeout(() => {
@@ -146,7 +155,6 @@ const GraphViewer = () => {
 
       return () => clearTimeout(timer)
     }
-    prevTheme.current = theme
     console.log('Initialized sigma settings for theme:', theme)
   }, [theme])
 
@@ -206,7 +214,10 @@ const GraphViewer = () => {
 
         <FocusOnNode node={autoFocusedNode} move={moveToSelectedNode} />
 
-        <div className="absolute top-2 left-2 flex items-start gap-2">
+        {/* z-10 keeps the controls above the canvas. Without it the graph's
+            own node labels were drawn underneath the search box and the
+            toolbar read as transparent clutter on top of the graph. */}
+        <div className="absolute top-2 left-2 z-10 flex items-start gap-2">
           <GraphLabels />
           <GraphFileFilter />
           {showNodeSearchBar && !isThemeSwitching && (

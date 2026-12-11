@@ -4,7 +4,7 @@ import ThemeProvider from '@/components/ThemeProvider'
 import ApiKeyAlert from '@/components/ApiKeyAlert'
 import StatusIndicator from '@/components/status/StatusIndicator'
 import { SiteInfo, webuiPrefix } from '@/lib/constants'
-import { cn } from '@/lib/utils'
+import { canAutoGuestLogin, cn } from '@/lib/utils'
 import { useBackendState, useAuthStore } from '@/stores/state'
 import { useSettingsStore } from '@/stores/settings'
 import { getAuthStatus } from '@/api/lightrag'
@@ -118,8 +118,10 @@ function App() {
         const token = localStorage.getItem('LIGHTRAG-API-TOKEN');
         const status = await getAuthStatus();
 
-        // If auth is not configured and a new token is returned, use the new token
-        if (!status.auth_configured && status.access_token) {
+        // If auth is not configured and a new token is returned, use the new token.
+        // When an API key is also required the guest token alone gets 403 on
+        // every call, so the login page must collect the key instead.
+        if (canAutoGuestLogin(status)) {
           useAuthStore.getState().login(
             status.access_token, // Use the new token
             true, // Guest mode
@@ -172,7 +174,7 @@ function App() {
     <ThemeProvider>
       {initializing ? (
       // Loading state mirroring the rail + header shell so hydration does not shift the layout
-        <div className="flex h-screen w-screen overflow-hidden">
+        <div className="flex h-screen w-full overflow-hidden">
           <div
             aria-hidden="true"
             className={cn('bg-card border-r shrink-0', sidebarCollapsed ? 'w-14' : 'w-52')}
@@ -200,7 +202,7 @@ function App() {
         </div>
       ) : (
       // Main content after initialization
-        <main className="flex h-screen w-screen overflow-hidden">
+        <main className="flex h-screen w-full overflow-hidden">
           <Tabs
             defaultValue={currentTab}
             className="!m-0 flex grow !p-0 overflow-hidden"

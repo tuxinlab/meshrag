@@ -408,9 +408,65 @@ def parse_args() -> argparse.Namespace:
     args.guest_token_expire_hours = get_env_value("GUEST_TOKEN_EXPIRE_HOURS", 24, float)
     args.jwt_algorithm = get_env_value("JWT_ALGORITHM", "HS256")
 
+    # Login brute-force protection (CWE-307). Set attempts to 0 to disable.
+    args.login_max_failed_attempts = get_env_value("LOGIN_MAX_FAILED_ATTEMPTS", 5, int)
+    args.login_lockout_window_seconds = get_env_value(
+        "LOGIN_LOCKOUT_WINDOW_SECONDS", 300, float
+    )
+
     # Token auto-renewal configuration (sliding window expiration)
     args.token_auto_renew = get_env_value("TOKEN_AUTO_RENEW", True, bool)
     args.token_renew_threshold = get_env_value("TOKEN_RENEW_THRESHOLD", 0.5, float)
+
+    # Per-role LLM overrides. Each role may point at a different binding/model
+    # so extraction can run on a cheap model while queries use a strong one.
+    # Unset keys inherit the base LLM_* settings.
+    args.role_llm_configs = {
+        role: {
+            key: value
+            for key, value in (
+                (
+                    "model",
+                    get_env_value(f"{prefix}_LLM_MODEL", None, special_none=True),
+                ),
+                (
+                    "binding",
+                    get_env_value(f"{prefix}_LLM_BINDING", None, special_none=True),
+                ),
+                (
+                    "host",
+                    get_env_value(
+                        f"{prefix}_LLM_BINDING_HOST", None, special_none=True
+                    ),
+                ),
+                (
+                    "api_key",
+                    get_env_value(
+                        f"{prefix}_LLM_BINDING_API_KEY", None, special_none=True
+                    ),
+                ),
+                (
+                    "max_async",
+                    get_env_value(
+                        f"{prefix}_MAX_ASYNC_LLM", None, int, special_none=True
+                    ),
+                ),
+                (
+                    "timeout",
+                    get_env_value(
+                        f"{prefix}_LLM_TIMEOUT", None, int, special_none=True
+                    ),
+                ),
+            )
+            if value is not None
+        }
+        for role, prefix in (
+            ("extract", "EXTRACT"),
+            ("keyword", "KEYWORD"),
+            ("query", "QUERY"),
+            ("vlm", "VLM"),
+        )
+    }
 
     # Rerank model configuration
     args.rerank_model = get_env_value("RERANK_MODEL", None)

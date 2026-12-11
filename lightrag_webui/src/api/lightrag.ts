@@ -2,7 +2,7 @@ import axios, { AxiosError } from 'axios'
 import { backendBaseUrl, popularLabelsDefaultLimit, searchLabelsDefaultLimit } from '@/lib/constants'
 import { errorMessage } from '@/lib/utils'
 import { useSettingsStore } from '@/stores/settings'
-import { useAuthStore } from '@/stores/state'
+import { useAuthStore, useBackendState } from '@/stores/state'
 import { navigationService } from '@/services/navigation'
 
 // Types
@@ -494,6 +494,12 @@ export type AuthStatusResponse = {
   access_token?: string
   token_type?: string
   auth_mode?: 'enabled' | 'disabled'
+  /**
+   * True when the server also demands an X-API-Key. A guest token alone is
+   * not enough in that mode, so the UI must ask for the key instead of
+   * treating the deployment as open.
+   */
+  api_key_required?: boolean
   message?: string
   core_version?: string
   api_version?: string
@@ -757,6 +763,32 @@ axiosInstance.interceptors.response.use(
         // 5. Non-guest mode: navigate to login page
         navigationService.navigateToLogin();
         return Promise.reject(new Error('Authentication required'));
+      }
+      // A credential refusal must reach the shared store, not just the caller's
+      // catch block: ApiKeyAlert watches that store, and most callers only show
+      // a toast. Without this the user sees "403 Forbidden" and no way to fix
+      // the key they were asked for.
+      //
+      // This only applies when the refusal describes the key in use *now*. A
+      // request sent before the user fixed the key can land after the dialog
+      // closed and would otherwise reopen it in a loop.
+      if (error.response.status === 403) {
+        const detail = (error.response.data as { detail?: unknown } | undefined)?.detail;
+        const headers = error.config?.headers as
+          | { get?: (name: string) => unknown; [key: string]: unknown }
+          | undefined;
+        const sentKey =
+          (typeof headers?.get === 'function' ? headers.get('X-API-Key') : undefined) ??
+          headers?.['X-API-Key'];
+        const currentKey = useSettingsStore.getState().apiKey;
+        const isCurrentKey = (sentKey ?? null) === (currentKey ?? null);
+        if (
+          isCurrentKey &&
+          typeof detail === 'string' &&
+          (detail.includes(InvalidApiKeyError) || detail.includes(RequireApiKeError))
+        ) {
+          useBackendState.getState().setErrorMessage(detail, 'API Key Required');
+        }
       }
       throw new Error(
         `${error.response.status} ${error.response.statusText}\n${JSON.stringify(

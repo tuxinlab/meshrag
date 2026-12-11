@@ -2,6 +2,8 @@ from __future__ import annotations
 import weakref
 
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import asyncio
 import html
@@ -10,13 +12,14 @@ import inspect
 import json
 import logging
 import logging.handlers
+import math
 import os
 import re
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from functools import wraps
+from functools import partial, wraps
 from hashlib import md5
 from typing import (
     Any,
@@ -43,9 +46,16 @@ from lightrag.constants import (
     VALID_SOURCE_IDS_LIMIT_METHODS,
     SOURCE_IDS_LIMIT_METHOD_FIFO,
 )
+from lightrag.exceptions import (
+    EmptyTruncatedResponseError,
+    ReasoningOnlyResponseError,
+)
 
 # Precompile regex pattern for JSON sanitization (module-level, compiled once)
 _SURROGATE_PATTERN = re.compile(r"[\uD800-\uDFFF\uFFFE\uFFFF]")
+# C0 control characters and DEL, excluding tab/newline/carriage-return so
+# intentional whitespace in parsed blocks survives.
+_CONTROL_CHAR_PATTERN_ALL = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]")
 
 
 class SafeStreamHandler(logging.StreamHandler):
@@ -272,6 +282,68 @@ def set_verbose_debug(enabled: bool):
 
 
 statistic_data = {"llm_call": 0, "llm_cache": 0, "embed_call": 0}
+
+
+def make_lightrag_doc_content(merged_text: str) -> str:
+    """Build the ``full_docs.content`` value for a parsed document record.
+
+    The ``{{LRdoc}}`` marker distinguishes parsed-format content from raw text;
+    the body is the merged text from the ``.blocks.jsonl`` content rows, so
+    fixed-window chunking can run identically on either input (the marker is
+    stripped at chunking time).
+    """
+    return f"{{{{LRdoc}}}}{merged_text or ''}"
+
+
+def sidecar_uri_for(parsed_artifact_dir) -> str:
+    """Build the canonical sidecar URI for a local artifact directory.
+
+    Always ends with ``/`` so a reader can tell a directory from a file.
+    ``Path.as_uri()`` keeps a Windows drive in the path (``file:///C:/...``)
+    rather than the authority.
+    """
+    from pathlib import Path as _Path
+
+    p = _Path(parsed_artifact_dir).resolve()
+    uri = p.as_uri()
+    return uri if uri.endswith("/") else uri + "/"
+
+
+def parse_optional_float(raw: str | None) -> float | None:
+    """Decode env strings (or any text) into ``float | None``.
+
+    Empty string and the literal ``"None"`` (case-insensitive) collapse to
+    ``None`` so a knob can be left un-set in ``.env`` and the consumer falls
+    back to its own default. Any other non-numeric value raises ``ValueError``
+    so a misconfigured env fails loudly at parse time instead of silently
+    downstream. Non-finite values (``nan`` / ``inf``) are rejected: they parse
+    as floats but corrupt chunker thresholds.
+    """
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped or stripped.lower() == "none":
+        return None
+    value = float(stripped)
+    if not math.isfinite(value):
+        raise ValueError(f"expected a finite float, got {raw!r}")
+    return value
+
+
+def safe_log_value(value: str, max_length: int = 200) -> str:
+    """Make a caller-supplied value safe to embed in a log line.
+
+    Replaces non-printable characters -- notably CR/LF, which could otherwise
+    be used to forge extra log lines (log injection) -- with '?' and truncates
+    over-long values. Only the *logged* form is sanitized; the caller keeps the
+    original value for its own logic.
+    """
+    # Truncate BEFORE the per-character pass: the value can be as large as a
+    # request body, and the replacement is one-for-one, so the result is the same.
+    sanitized = "".join(ch if ch.isprintable() else "?" for ch in value[:max_length])
+    if len(value) > max_length:
+        sanitized += "…(truncated)"
+    return sanitized
 
 
 class LightragPathFilter(logging.Filter):
@@ -1121,10 +1193,100 @@ def wrap_embedding_func_with_attrs(**kwargs):
 
 
 def load_json(file_name):
+    """Read a JSON file, treating an unreadable/empty one as absent.
+
+    An empty file is what a crash mid-write leaves behind on backends that
+    still write in place, and on Windows an antivirus or indexer can
+    momentarily hold the file open. Raising JSONDecodeError for either would
+    make the whole storage namespace — and therefore the knowledge base —
+    fail to load, so an empty or whitespace-only file is reported as missing
+    (``None``), which every caller already handles as "nothing stored yet".
+    Genuinely malformed content still raises, because silently discarding it
+    would hide corruption.
+    """
     if not os.path.exists(file_name):
         return None
     with open(file_name, encoding="utf-8-sig") as f:
-        return json.load(f)
+        content = f.read()
+    if not content.strip():
+        return None
+    return json.loads(content)
+
+
+def validate_workspace(workspace: str) -> str:
+    """Validate a workspace name used to build per-workspace directories.
+
+    File-based storages place their data in a subdirectory named after the
+    workspace under ``working_dir`` (``os.path.join(working_dir, workspace)``).
+    To prevent path traversal, the workspace must be a single path component:
+    it may not contain a path separator nor be a relative path reference.
+
+    Unlike a sanitizing approach, this validator does NOT rewrite the name.
+    Legitimate names containing dots (e.g. ``"v1.0"``) are accepted unchanged,
+    while unsafe names are rejected so the caller fails fast instead of
+    silently reading or writing outside the intended directory.
+
+    Args:
+        workspace: Workspace name from configuration, an API request, or an
+            environment variable.
+
+    Returns:
+        The workspace name unchanged when it is valid.
+
+    Raises:
+        ValueError: If the workspace is empty, is ``"."`` or ``".."``, or
+            contains ``/``, ``\\``, a NUL, or a Windows drive/UNC prefix.
+    """
+    if not workspace:
+        raise ValueError("Invalid workspace name: must not be empty")
+    if "\x00" in workspace:
+        raise ValueError(
+            f"Invalid workspace name {workspace!r}: must not contain NUL bytes"
+        )
+    if "/" in workspace or "\\" in workspace or workspace in (".", ".."):
+        raise ValueError(
+            f"Invalid workspace name {workspace!r}: must not contain path "
+            "separators ('/', '\\\\') or be a relative path reference ('.', '..')"
+        )
+    # Windows resolves these to a drive root regardless of the join, and a
+    # trailing dot/space is silently stripped by the filesystem, which would
+    # let "kb." and "kb" alias the same directory.
+    if re.match(r"^[A-Za-z]:", workspace):
+        raise ValueError(
+            f"Invalid workspace name {workspace!r}: must not carry a drive prefix"
+        )
+    if workspace != workspace.strip() or workspace.endswith("."):
+        raise ValueError(
+            f"Invalid workspace name {workspace!r}: must not begin or end with "
+            "whitespace or end with a dot"
+        )
+    # Characters Windows forbids in a file name, and its reserved device
+    # names: without this a kb_id like "kb:stream" passes validation and then
+    # every storage's os.makedirs fails with WinError 267 -- a 500 where the
+    # caller's id was the problem. Refused on every platform, so a name that
+    # works on one host cannot break the knowledge base when the data is
+    # moved to Windows.
+    invalid = [ch for ch in '<>:"|?*' if ch in workspace]
+    invalid += [ch for ch in workspace if ord(ch) < 32]
+    if invalid:
+        raise ValueError(
+            f"Invalid workspace name {workspace!r}: must not contain any of "
+            f'< > : " | ? * or control characters'
+        )
+    reserved = workspace.split(".")[0].upper()
+    if reserved in {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }:
+        raise ValueError(
+            f"Invalid workspace name {workspace!r}: {reserved} is a reserved "
+            "device name on Windows"
+        )
+    return workspace
 
 
 def _sanitize_string_for_json(text: str) -> str:
@@ -1148,6 +1310,23 @@ def _sanitize_string_for_json(text: str) -> str:
 
     # Slow path: Remove problematic characters using C-level regex substitution
     return _SURROGATE_PATTERN.sub("", text)
+
+
+def strip_control_characters(text: str, replacement_char: str = "") -> str:
+    """Remove control/separator chars and surrogates while preserving text.
+
+    Strips surrogates and C0 control characters (keeping ``\\t``/``\\n``/``\\r``)
+    but deliberately does *not* ``html.unescape`` or ``.strip()`` the result.
+
+    Safe for text carrying intentional markup — parsed sidecar block content
+    holds ``<table>``/``<drawing>``/``<equation>`` tags, where unescaping
+    ``&lt;`` would corrupt the markup. For control-char-free input it returns
+    the string unchanged.
+    """
+    if not text:
+        return text
+    text = _SURROGATE_PATTERN.sub(replacement_char, text)
+    return _CONTROL_CHAR_PATTERN_ALL.sub(replacement_char, text)
 
 
 class SanitizingJSONEncoder(json.JSONEncoder):
@@ -1229,21 +1408,37 @@ def write_json(json_obj, file_name):
         bool: True if sanitization was applied (caller should reload data),
               False if direct write succeeded (no reload needed)
     """
-    try:
-        # Strategy 1: Fast path - try direct serialization
-        with open(file_name, "w", encoding="utf-8") as f:
-            json.dump(json_obj, f, indent=2, ensure_ascii=False)
-        return False  # No sanitization needed, no reload required
+    from lightrag.file_atomic import atomic_write
 
-    except (UnicodeEncodeError, UnicodeDecodeError) as e:
-        logger.debug(f"Direct JSON write failed, using sanitizing encoder: {e}")
+    sanitized = False
 
-    # Strategy 2: Use custom encoder (sanitizes during serialization, zero memory copy)
-    with open(file_name, "w", encoding="utf-8") as f:
-        json.dump(json_obj, f, indent=2, ensure_ascii=False, cls=SanitizingJSONEncoder)
+    def _do_write(tmp_path: str) -> None:
+        nonlocal sanitized
+        try:
+            # Strategy 1: Fast path - try direct serialization
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(json_obj, f, indent=2, ensure_ascii=False)
+        except (UnicodeEncodeError, UnicodeDecodeError) as e:
+            logger.debug(f"Direct JSON write failed, using sanitizing encoder: {e}")
+            # Strategy 2: Sanitizing encoder (zero-copy). Reusing the same tmp
+            # path keeps the publish a single rename even on the slow path.
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    json_obj,
+                    f,
+                    indent=2,
+                    ensure_ascii=False,
+                    cls=SanitizingJSONEncoder,
+                )
+            sanitized = True
 
-    logger.info(f"JSON sanitization applied during write: {file_name}")
-    return True  # Sanitization applied, reload recommended
+    # A crash mid-write must leave the previous snapshot readable, not a
+    # truncated JSON file that load_json cannot parse.
+    atomic_write(file_name, _do_write)
+
+    if sanitized:
+        logger.info(f"JSON sanitization applied during write: {file_name}")
+    return sanitized  # Sanitization applied, reload recommended
 
 
 class TokenizerInterface(Protocol):
@@ -1299,6 +1494,170 @@ class Tokenizer:
             The decoded string.
         """
         return self.tokenizer.decode(tokens)
+
+    # ------------------------------------------------------------------
+    # Encode-verified split / truncate contract
+    # ------------------------------------------------------------------
+    #
+    # BPE token counts are not monotonic in text length: a shorter substring
+    # can encode to MORE tokens than the longer text it came from. So nothing
+    # short of re-encoding the actual candidate can be trusted to fit a budget.
+    # Every span returned below is independently re-encoded and verified.
+    #
+    # Implemented on the base class with ``encode`` only, so third-party
+    # Tokenizer subclasses get correct behaviour without implementing anything
+    # new. ``TiktokenTokenizer`` overrides these with a decode_with_offsets
+    # fast path.
+
+    def _bounded_prefix_span(
+        self, content: str, start_char: int, max_tokens: int
+    ) -> TokenSpan:
+        """Longest prefix of ``content[start_char:]`` that fits ``max_tokens``.
+
+        Retreat is exponential in characters (1, 2, 4, 8, ...) and strictly
+        one-directional, so a candidate is never revisited.
+        """
+        remaining = content[start_char:]
+        if not remaining:
+            return TokenSpan(start_char, start_char, 0)
+
+        # Exponential growth: the largest k with len(encode(prefix_k)) <= max.
+        low, high = 0, len(remaining)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if len(self.encode(remaining[:mid])) <= max_tokens:
+                low = mid
+            else:
+                high = mid - 1
+
+        if low > 0:
+            candidate = remaining[:low]
+            return TokenSpan(start_char, start_char + low, len(self.encode(candidate)))
+
+        # Not even one character fits. A single code point can itself span
+        # several tokens, so report precisely rather than returning an empty
+        # span the caller would mistake for "nothing to do".
+        first_cp = remaining[0]
+        first_cp_tokens = len(self.encode(first_cp))
+        if first_cp_tokens > max_tokens:
+            raise TokenBudgetError(max_tokens, first_cp_tokens, remaining[:80])
+        return TokenSpan(start_char, start_char + 1, first_cp_tokens)
+
+    def truncate_by_token_limit(self, content: str, max_tokens: int) -> TokenSpan:
+        """The longest prefix of ``content`` that encodes to <= ``max_tokens``.
+
+        The returned span's ``content[start:end]`` is a verbatim substring and
+        is guaranteed to re-encode within the budget.
+        """
+        if max_tokens <= 0:
+            raise ValueError(f"max_tokens must be positive, got {max_tokens}")
+        if not content:
+            return TokenSpan(0, 0, 0)
+
+        total_tokens = len(self.encode(content))
+        if total_tokens <= max_tokens:
+            return TokenSpan(0, len(content), total_tokens)
+        return self._bounded_prefix_span(content, 0, max_tokens)
+
+    def split_by_token_limit(
+        self, content: str, max_tokens: int, overlap_tokens: int = 0
+    ) -> List[TokenSpan]:
+        """Split ``content`` into consecutive spans, each verified to fit.
+
+        Args:
+            content: Text to split.
+            max_tokens: Per-span token ceiling.
+            overlap_tokens: Tokens of the previous span to repeat at the start
+                of the next one. Clamped to one less than the previous span's
+                own length so the split always advances.
+        """
+        if max_tokens <= 0:
+            raise ValueError(f"max_tokens must be positive, got {max_tokens}")
+        if overlap_tokens < 0:
+            raise ValueError(
+                f"overlap_tokens must be non-negative, got {overlap_tokens}"
+            )
+        if not content:
+            return []
+
+        total_tokens = len(self.encode(content))
+        if total_tokens <= max_tokens:
+            return [TokenSpan(0, len(content), total_tokens)]
+
+        spans: List[TokenSpan] = []
+        cursor = 0
+        total_len = len(content)
+        while cursor < total_len:
+            span = self._bounded_prefix_span(content, cursor, max_tokens)
+            spans.append(span)
+            if span.end <= cursor:
+                # Defensive: never loop forever on a degenerate tokenizer.
+                break
+            if span.end >= total_len:
+                break
+            # Rewind by the overlap, measured in characters would be inexact;
+            # rewind in tokens by re-deriving the char offset is what the
+            # tiktoken fast path does. Here, approximate the overlap by backing
+            # up proportionally, then verify — the next span re-encodes anyway.
+            if overlap_tokens <= 0:
+                cursor = span.end
+                continue
+            overlap_chars = 0
+            if span.token_count > 0:
+                overlap_chars = min(
+                    span.end - span.start,
+                    max(
+                        1,
+                        round(
+                            len(content[span.start : span.end])
+                            * overlap_tokens
+                            / span.token_count
+                        ),
+                    ),
+                )
+            cursor = max(span.end - overlap_chars, span.start + 1)
+        return spans
+
+
+class TokenSpan:
+    """A character-offset span into an original string, plus its token count.
+
+    ``content[start:end]`` is always a verbatim substring of the string that
+    produced this span — never a decoded reconstruction — and re-encoding it
+    yields exactly ``token_count`` tokens, guaranteed ``<= max_tokens``.
+    """
+
+    __slots__ = ("start", "end", "token_count")
+
+    def __init__(self, start: int, end: int, token_count: int):
+        self.start = start
+        self.end = end
+        self.token_count = token_count
+
+    def __repr__(self) -> str:
+        return (
+            f"TokenSpan(start={self.start}, end={self.end}, "
+            f"token_count={self.token_count})"
+        )
+
+
+class TokenBudgetError(Exception):
+    """Not even the first complete code point fits within the budget.
+
+    Carries the fields needed to diagnose the failure without re-deriving
+    them: the budget that was violated, the encoded token count of that single
+    code point under the same tokenizer, and a bounded preview.
+    """
+
+    def __init__(self, max_tokens: int, code_point_token_count: int, preview: str):
+        self.max_tokens = max_tokens
+        self.code_point_token_count = code_point_token_count
+        self.preview = preview
+        super().__init__(
+            f"Cannot fit content within max_tokens={max_tokens}: the first "
+            f"complete Unicode code point alone encodes to "
+            f"{code_point_token_count} token(s). Preview: {preview!r}"
+        )
 
 
 class TiktokenTokenizer(Tokenizer):
@@ -1929,12 +2288,214 @@ async def update_chunk_cache_list(
         )
 
 
+class TruncatedResponse(str):
+    """An LLM response that was cut off by the model's output token limit.
+
+    Behaves exactly like ``str`` so every downstream consumer — tolerant JSON
+    parsing, text sanitization, entity/relation extraction — keeps working on
+    the partial content unchanged. The only added meaning is a signal to the
+    LLM cache layer: a truncated response must NOT be persisted, because a
+    cached partial payload (e.g. cut-off extraction JSON) would be replayed on
+    every later run, even when a larger token budget would have produced the
+    complete output. See ``is_truncated_response`` and the cache-write guard in
+    ``use_llm_func_with_cache``.
+    """
+
+    __slots__ = ()
+
+
+def is_truncated_response(value: Any) -> bool:
+    """Return True if ``value`` is an LLM response flagged as token-limit truncated.
+
+    Safe for any input: non-string values (e.g. streaming async iterators) and
+    plain ``str`` responses from providers that do not emit the marker return
+    False, so callers degrade to the pre-existing "cache everything" behavior.
+    """
+    return isinstance(value, TruncatedResponse)
+
+
+def format_response_diagnostics(**fields: Any) -> str:
+    """Render provider response diagnostics as ``key=value`` pairs.
+
+    ``None`` becomes ``n/a`` so a field the provider did not report is visibly
+    absent rather than looking like a zero.
+    """
+    return ", ".join(
+        f"{key}={'n/a' if value is None else value}" for key, value in fields.items()
+    )
+
+
+def empty_length_truncated_hint(
+    budget_hint: str, *, reasoning_consumed_budget: bool = False
+) -> str:
+    """Explain an EMPTY response whose finish reason is the output token limit.
+
+    Shared by every binding so all providers describe the same failure
+    identically. This is the structurally-broken case, not "ran a bit long":
+    generation stopped before producing a single content token, so there is
+    nothing to salvage and nothing to cache — the caller raises rather than
+    returning "" and letting the document be indexed as an empty graph.
+
+    ``budget_hint`` names the provider's own output-budget knob, since that is
+    the actionable part and only the binding knows it.
+    """
+    cause = "generation hit the token limit before emitting any content"
+    if reasoning_consumed_budget:
+        cause += " (budget consumed by reasoning)"
+    return f"{cause}; {budget_hint}"
+
+
 def remove_think_tags(text: str) -> str:
-    """Remove <think>...</think> tags from the text
-    Remove  orphon ...</think> tags from the text also"""
-    return re.sub(
-        r"^(<think>.*?</think>|.*</think>)", "", text, flags=re.DOTALL
-    ).strip()
+    """Remove <think>...</think> tags and their content from the text.
+
+    Preserves the :class:`TruncatedResponse` marker so downstream consumers can
+    still distinguish partial model output after sanitization.
+
+    Handles two cases:
+    1. Complete <think>...</think> blocks anywhere in the text.
+    2. Orphaned </think> at the very start (e.g., from streaming that begins
+       mid-think-block), removing everything before and including it.
+    """
+    was_truncated = is_truncated_response(text)
+
+    # First, remove an orphaned </think> prefix: everything before the first
+    # </think> when no <think> tag precedes it.
+    text = re.sub(r"^((?!<think>).)*?</think>", "", text, flags=re.DOTALL)
+    # Then remove all complete <think>...</think> blocks
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    cleaned = text.strip()
+    return TruncatedResponse(cleaned) if was_truncated else cleaned
+
+
+def _reject_empty_truncated_response(
+    cleaned: str, *, raw_len: int, cache_type: str, chunk_id: str | None
+) -> None:
+    """Fail a truncated response that think-tag removal left with nothing.
+
+    The provider binding escalates its own empty + token-limit response, but it
+    cannot see this one: ``<think>reasoning</think>`` with no answer after it is
+    a NON-empty payload, so it passes the binding's check and only becomes
+    visibly empty here. This is the shared throat every KG-building LLM call
+    passes through, so the rule lands once for every provider.
+    """
+    if not is_truncated_response(cleaned) or cleaned.strip():
+        return
+    diagnostics = format_response_diagnostics(
+        chunk_id=chunk_id,
+        # Everything the model produced was reasoning, by construction: the
+        # payload was non-empty before think-tag removal and empty after.
+        reasoning_content_len=raw_len,
+    )
+    hint = empty_length_truncated_hint(
+        "consider raising the LLM's output token limit or disabling thinking "
+        "mode for this role",
+        reasoning_consumed_budget=True,
+    )
+    message = (
+        f"Received empty {cache_type} content after think-tag removal "
+        f"({diagnostics}): {hint}"
+    )
+    logger.error(message)
+    raise EmptyTruncatedResponseError(message)
+
+
+def strip_inline_reasoning(response: Any) -> Any:
+    """Remove an inline `` thinking...</think>`` trace from a finished answer.
+
+    ``reject_reasoning_only_answer`` only rejects an answer that is *nothing
+    but* reasoning. A model that puts its trace inline in ``content`` and then
+    answers normally passes that check -- and the trace went on to be returned
+    and cached as part of the answer, which is what a user sees as thousands of
+    characters of the model talking to itself before the actual answer.
+
+    Only a string is touched (a streaming iterator passes through: its frames
+    are chunked mid-trace and cannot be cleaned after the fact), and only when
+    it really carries a trace. ``remove_think_tags`` deletes everything before
+    the first close tag, so running it on an ordinary answer that merely
+    mentions the marker would silently truncate the text in front of it. A
+    trace here means an opening marker, or -- the shape a streamed trace leaves
+    when the leading frames were consumed elsewhere -- a close tag at the very
+    start.
+
+    The ``TruncatedResponse`` marker is preserved, and an answer the stripper
+    would empty is left as it was: turning a non-empty reply into nothing is
+    worse than the trace.
+    """
+    if not isinstance(response, str):
+        return response
+    head = response.lstrip()
+    # An opening marker anywhere, or a close tag at the very start (a streamed
+    # trace whose leading frames were consumed elsewhere). Anything else that
+    # merely mentions the marker in prose is left alone: ``remove_think_tags``
+    # deletes everything up to the first close tag, so it must not run on an
+    # answer that only talks about the marker.
+    close_tag = "<" + "/think>"
+    open_tag = "<" + "think>"
+    if open_tag not in response and not head.startswith(close_tag):
+        return response
+    cleaned = remove_think_tags(response)
+    if not cleaned.strip() and response.strip():
+        return response
+    return cleaned
+
+
+def is_reasoning_only_answer(response: Any) -> bool:
+    """Return True for a non-streaming answer that is a reasoning trace only.
+
+    True when nothing is left after ``remove_think_tags``, or when what is left
+    is an unclosed ``<think>`` block (inline reasoning cut off mid-trace).
+    False for streaming iterators, empty strings and any answer that carries
+    text outside the think block. Never raises.
+    """
+    if not isinstance(response, str) or not response.strip():
+        return False
+    cleaned = remove_think_tags(response)
+    unclosed_think = cleaned.startswith("<think>") and "</think>" not in cleaned
+    return not cleaned or unclosed_think
+
+
+def reject_reasoning_only_answer(response: Any) -> None:
+    """Fail a non-streaming query answer that is reasoning and nothing else.
+
+    Call it on the answering LLM's result BEFORE the query-cache write. The
+    query paths pass ``enable_cot=True`` for streaming, and a
+    ``<think>...</think>`` wrapper with no answer after it is a NON-empty
+    string, so without this check it is returned and cached as the answer. This
+    is the safety net for every source of that shape: models that put the trace
+    inline in ``content``, and custom LLM functions.
+
+    Raises :class:`EmptyTruncatedResponseError` for a ``TruncatedResponse`` and
+    :class:`ReasoningOnlyResponseError` otherwise. Streaming responses and
+    answers with text outside the think block pass through. Only lengths are
+    logged, never content.
+    """
+    if not is_reasoning_only_answer(response):
+        return
+    truncated = is_truncated_response(response)
+    diagnostics = format_response_diagnostics(
+        truncated=truncated,
+        response_len=len(response),
+        answer_len=0,
+    )
+    if truncated:
+        hint = empty_length_truncated_hint(
+            "consider raising the LLM's output token limit or disabling "
+            "thinking mode for the query role",
+            reasoning_consumed_budget=True,
+        )
+    else:
+        hint = (
+            "model returned reasoning-only output; consider disabling thinking "
+            "mode or lowering the reasoning effort for the query role"
+        )
+    message = (
+        "Query answer carried no text outside the reasoning trace "
+        f"({diagnostics}): {hint}"
+    )
+    logger.error(message)
+    if truncated:
+        raise EmptyTruncatedResponseError(message)
+    raise ReasoningOnlyResponseError(message)
 
 
 async def use_llm_func_with_cache(
@@ -2034,26 +2595,44 @@ async def use_llm_func_with_cache(
             safe_user_prompt, system_prompt=safe_system_prompt, **kwargs
         )
 
+        # ``remove_think_tags`` re-wraps its result, so the truncation marker
+        # survives sanitization and both the guard below and the caller read the
+        # same flag off ``res``.
+        raw_len = len(res)
         res = remove_think_tags(res)
+        _reject_empty_truncated_response(
+            res, raw_len=raw_len, cache_type=cache_type, chunk_id=chunk_id
+        )
+        res_truncated = is_truncated_response(res)
 
         # Generate timestamp for cache miss (LLM call completion time)
         current_timestamp = int(time.time())
 
         if llm_response_cache.global_config.get("enable_llm_cache_for_entity_extract"):
-            await save_to_cache(
-                llm_response_cache,
-                CacheData(
-                    args_hash=arg_hash,
-                    content=res,
-                    prompt=_prompt,
-                    cache_type=cache_type,
-                    chunk_id=chunk_id,
-                ),
-            )
+            if res_truncated:
+                # Do not persist truncated output: a cached partial payload
+                # (cut-off extraction JSON) would be replayed on every later
+                # run, even after the operator raises the token budget. Nothing
+                # is attached either, so no reference is left dangling.
+                logger.warning(
+                    f"Skipping LLM cache write for truncated {cache_type} response "
+                    f"(finish_reason=length, chunk_id={chunk_id})"
+                )
+            elif res:
+                await save_to_cache(
+                    llm_response_cache,
+                    CacheData(
+                        args_hash=arg_hash,
+                        content=res,
+                        prompt=_prompt,
+                        cache_type=cache_type,
+                        chunk_id=chunk_id,
+                    ),
+                )
 
-            # Add cache key to collector if provided
-            if cache_keys_collector is not None:
-                cache_keys_collector.append(cache_key)
+                # Add cache key to collector if provided
+                if cache_keys_collector is not None:
+                    cache_keys_collector.append(cache_key)
 
         return res, current_timestamp
 
@@ -2076,7 +2655,14 @@ async def use_llm_func_with_cache(
 
     # Generate timestamp for non-cached LLM call
     current_timestamp = int(time.time())
-    return remove_think_tags(res), current_timestamp
+    raw_len = len(res)
+    res = remove_think_tags(res)
+    # The no-cache path has nothing to poison, but the answer is still empty:
+    # reporting it here keeps the failure identical to the cached path.
+    _reject_empty_truncated_response(
+        res, raw_len=raw_len, cache_type=cache_type, chunk_id=chunk_id
+    )
+    return res, current_timestamp
 
 
 def get_content_summary(content: str, max_length: int = 250) -> str:
@@ -3011,6 +3597,61 @@ def parse_relation_chunk_key(key: str) -> tuple[str, str]:
     return parts[0], parts[1]
 
 
+async def flush_storages_or_raise(storages: list[Any]) -> None:
+    """Commit every storage, and refuse to continue unless each one landed.
+
+    ``index_done_callback`` reports a commit that did not reach the file in
+    two ways: it raises, or it returns ``False`` when it declined the commit
+    (another process published first, or a recovery reload is still owed).
+    Both used to be swallowed by ``asyncio.gather``, so a document was marked
+    PROCESSED and an admin edit answered 200 while nothing had been written.
+
+    Every storage is awaited before the first failure is raised, so a failed
+    one cannot leave its siblings running detached. Only an explicit
+    ``False`` counts as a declined commit: the base signature is ``-> None``
+    and backends that return nothing have committed.
+    """
+    from .exceptions import IndexFlushError
+
+    storages = [storage for storage in storages if storage is not None]
+
+    async def _flush(storage_inst) -> None:
+        namespace = getattr(storage_inst, "final_namespace", None) or getattr(
+            storage_inst, "namespace", ""
+        )
+        try:
+            committed = await storage_inst.index_done_callback()
+        except Exception as e:
+            raise IndexFlushError(type(storage_inst).__name__, namespace, e) from e
+        if committed is False:
+            raise IndexFlushError(
+                type(storage_inst).__name__,
+                namespace,
+                RuntimeError(
+                    "index_done_callback declined the commit: the storage "
+                    "reloaded a newer snapshot from disk, or still owes a "
+                    "recovery reload, and the pending mutations were not "
+                    "published"
+                ),
+            )
+
+    results = await asyncio.gather(
+        *(_flush(storage_inst) for storage_inst in storages),
+        return_exceptions=True,
+    )
+    errors = [result for result in results if isinstance(result, BaseException)]
+    if not errors:
+        return
+    # A cooperative cancellation is not a storage failure and must propagate
+    # as itself.
+    for error in errors:
+        if isinstance(error, asyncio.CancelledError):
+            raise error
+    for extra in errors[1:]:
+        logger.error(f"Additional index flush failure: {extra}")
+    raise errors[0]
+
+
 def generate_track_id(prefix: str = "upload") -> str:
     """Generate a unique tracking ID with timestamp and UUID
 
@@ -3313,6 +3954,11 @@ def convert_to_user_format(
             "file_path": chunk.get("file_path", "unknown_source"),
             "chunk_id": chunk.get("chunk_id", ""),
         }
+        # Expose the section path when the chunker recorded one, so a caller
+        # can show which chapter a passage came from. Omitted (not null) for
+        # chunks without it, keeping the payload shape unchanged for raw text.
+        if chunk.get("content_headings"):
+            chunk_data["content_headings"] = chunk["content_headings"]
         formatted_chunks.append(chunk_data)
 
     logger.debug(
@@ -3461,3 +4107,59 @@ def generate_reference_list_from_chunks(
         reference_list.append({"reference_id": str(i + 1), "file_path": file_path})
 
     return reference_list, updated_chunks
+
+
+# ---------------------------------------------------------------------------
+# Chunking executor
+# ---------------------------------------------------------------------------
+# Chunking strategies may call a synchronous embedder (semantic chunking embeds
+# every sentence window). Doing that on the event loop would stall every
+# concurrent request for the duration of the embedding round trip, so it runs on
+# a dedicated single-worker pool — single worker because the strategies share one
+# tokenizer instance and do not need intra-chunking parallelism.
+_CHUNKING_EXECUTOR: ThreadPoolExecutor | None = None
+_CHUNKING_EXECUTOR_GUARD = threading.Lock()
+CHUNKING_SUBMIT_LIMIT = 8
+
+
+def get_chunking_executor() -> ThreadPoolExecutor:
+    """The process-wide single-worker pool used for chunking work."""
+    global _CHUNKING_EXECUTOR
+    if _CHUNKING_EXECUTOR is None:
+        with _CHUNKING_EXECUTOR_GUARD:
+            if _CHUNKING_EXECUTOR is None:
+                _CHUNKING_EXECUTOR = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="lightrag-chunking"
+                )
+    return _CHUNKING_EXECUTOR
+
+
+async def run_in_chunking_executor(fn: Callable[..., Any], *args: Any, **kwargs) -> Any:
+    """Run a synchronous, chunking-bound callable off the event loop.
+
+    Bounded by a per-loop semaphore so a burst of concurrent ingests cannot
+    queue unbounded submissions ahead of the single worker.
+    """
+    semaphore = _get_loop_semaphore("chunking", CHUNKING_SUBMIT_LIMIT)
+    async with semaphore:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            get_chunking_executor(), partial(fn, *args, **kwargs)
+        )
+
+
+_LOOP_SEMAPHORES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _get_loop_semaphore(name: str, limit: int) -> asyncio.Semaphore:
+    """A semaphore bound to the running loop (a loop-less one would break)."""
+    loop = asyncio.get_running_loop()
+    per_loop = _LOOP_SEMAPHORES.get(loop)
+    if per_loop is None:
+        per_loop = {}
+        _LOOP_SEMAPHORES[loop] = per_loop
+    semaphore = per_loop.get(name)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(limit)
+        per_loop[name] = semaphore
+    return semaphore

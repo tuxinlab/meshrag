@@ -3,14 +3,20 @@ This module contains all query-related routes for the LightRAG API.
 """
 
 import asyncio
+import hmac
 import json
+import os
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator, model_validator
 from lightrag.base import QueryParam
-from lightrag.api.rag_manager import UnknownKnowledgeBaseError
+from lightrag.api.rag_manager import (
+    KnowledgeBaseDeletedDuringOperation,
+    UnknownKnowledgeBaseError,
+)
 from lightrag.api.utils_api import get_combined_auth_dependency
+from lightrag.query_validation import validate_query_not_empty, validate_rag_query
 from lightrag.utils import logger
 
 
@@ -44,9 +50,27 @@ class ExternalKBConfig(BaseModel):
 
 class QueryRequest(BaseModel):
     query: str = Field(
-        min_length=3,
+        # Deliberately no min_length: a character count treats "   " as long
+        # enough and a two-character CJK query ("红烧") as too short. The
+        # validators below measure weighted length instead.
         description="The query text",
     )
+
+    @field_validator("query", mode="after")
+    @classmethod
+    def _query_not_blank(cls, query: str) -> str:
+        # Applies to every mode, including bypass: a bypass query still has to
+        # carry a prompt, it is only exempt from the retrieval minimum.
+        return validate_query_not_empty(query)
+
+    @model_validator(mode="after")
+    def _enforce_rag_query_minimum(self) -> "QueryRequest":
+        # A retrieval query needs enough signal to match anything. Weighted
+        # length counts a CJK character as two English-equivalent ones, so a
+        # two-character Chinese word passes while whitespace does not.
+        if self.mode != "bypass":
+            validate_rag_query(self.query)
+        return self
 
     mode: Literal["local", "global", "hybrid", "naive", "mix", "bypass"] = Field(
         default="mix",
@@ -286,6 +310,14 @@ class ReferenceItem(BaseModel):
 
     reference_id: str = Field(description="Unique reference identifier")
     file_path: str = Field(description="Path to the source file")
+    # Which knowledge base the file came from. A multi-KB query can return the
+    # same file path from two bases, and without this the client cannot tell
+    # the two citations apart (``/query/data`` has always carried it).
+    kb_id: Optional[str] = Field(
+        default=None,
+        description="Knowledge base the referenced file belongs to "
+        "(present for multi-KB queries; external sources carry their URL)",
+    )
     content: Optional[List[str]] = Field(
         default=None,
         description="List of chunk contents from this file (only present when include_chunk_content=True)",
@@ -724,6 +756,10 @@ def create_query_routes(
             # Validation errors (unknown model profile / external KB, unknown
             # knowledge base ids) keep their 4xx status instead of a blanket 500.
             raise
+        except KnowledgeBaseDeletedDuringOperation as e:
+            # The base vanished mid-query. 409 tells the caller to retry
+            # against a live base instead of reporting a server fault.
+            raise HTTPException(status_code=409, detail=str(e))
         except UnknownKnowledgeBaseError:
             # Echo the requested ids instead of the exception text, which may
             # embed internal details (flagged as stack-trace exposure).
@@ -1094,7 +1130,11 @@ def create_query_routes(
                                     yield f"{json.dumps({'response': chunk})}\n"
                         except Exception as e:
                             logger.error(f"Streaming error: {str(e)}")
-                            yield f"{json.dumps({'error': 'Internal streaming error'})}\n"
+                            # Say what happened: a bare "internal error" is
+                            # indistinguishable from a bug when the real cause
+                            # is a base deleted mid-stream.
+                            detail = str(e).strip() or type(e).__name__
+                            yield f"{json.dumps({'error': f'Streaming error: {detail}'})}\n"
                 else:
                     # Non-streaming mode: send complete response in one message
                     response_content = llm_response.get("content", "")
@@ -1124,6 +1164,10 @@ def create_query_routes(
             # Validation errors (unknown model profile / external KB, unknown
             # knowledge base ids) keep their 4xx status instead of a blanket 500.
             raise
+        except KnowledgeBaseDeletedDuringOperation as e:
+            # The base vanished mid-query. 409 tells the caller to retry
+            # against a live base instead of reporting a server fault.
+            raise HTTPException(status_code=409, detail=str(e))
         except UnknownKnowledgeBaseError:
             # Echo the requested ids instead of the exception text, which may
             # embed internal details (flagged as stack-trace exposure).
@@ -1567,16 +1611,24 @@ def create_query_routes(
             if isinstance(response, dict):
                 return QueryDataResponse(**response)
             else:
-                # Handle unexpected response format
+                # Handle unexpected response format. ``metadata`` is required by
+                # the model: omitting it raised a validation error, which the
+                # generic handler turned into a 500 for what is a failure the
+                # caller can act on.
                 return QueryDataResponse(
                     status="failure",
                     message="Invalid response type",
                     data={},
+                    metadata={},
                 )
         except HTTPException:
             # Validation errors (unknown model profile / external KB, unknown
             # knowledge base ids) keep their 4xx status instead of a blanket 500.
             raise
+        except KnowledgeBaseDeletedDuringOperation as e:
+            # The base vanished mid-query. 409 tells the caller to retry
+            # against a live base instead of reporting a server fault.
+            raise HTTPException(status_code=409, detail=str(e))
         except UnknownKnowledgeBaseError:
             # Echo the requested ids instead of the exception text, which may
             # embed internal details (flagged as stack-trace exposure).
@@ -1598,19 +1650,48 @@ def create_query_routes(
     # 外部知识库模拟接口（测试用）
     # ──────────────────────────────────────────
 
-    # 外部知识库模拟接口的独立 API Key
-    EXT_KB_TEST_API_KEY = "ext-kb-test-sk-2026"
+    # 外部知识库模拟接口的独立 API Key。
+    # 必须由环境变量提供：源码里硬编码的密钥一旦进入镜像就是一则公开凭据，
+    # 而这两个端点会消耗 LLM 额度。未配置时端点直接返回 503，不做"默认放行"。
+    EXT_KB_TEST_API_KEY = (os.getenv("EXT_KB_TEST_API_KEY") or "").strip()
+
+    def _require_ext_kb_key(authorization: Optional[str]) -> None:
+        """校验调用方凭据；未配置密钥时拒绝服务而不是放行。"""
+        if not EXT_KB_TEST_API_KEY:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "External KB test endpoints are disabled. Set "
+                    "EXT_KB_TEST_API_KEY to enable them."
+                ),
+            )
+        if not authorization or not hmac.compare_digest(
+            authorization, f"Bearer {EXT_KB_TEST_API_KEY}"
+        ):
+            raise HTTPException(
+                status_code=401, detail="Unauthorized: invalid or missing API key"
+            )
 
     class ExtRetrievalRequest(BaseModel):
         """检索型请求，与 external_kb_client 发出的格式一致。"""
 
         query: str
         top_k: int = Field(default=5, ge=1, le=50)
+        # Optional: which knowledge base to read. Omitted means the deployment's
+        # default. A hard-coded id cannot work for anyone whose knowledge base
+        # is named differently -- including every deployment that never created
+        # one called "kb1".
+        kb_id: Optional[str] = Field(
+            default=None, description="Knowledge base to read; default if omitted"
+        )
 
     class ExtRAGRequest(BaseModel):
         """RAG 型请求，与 external_kb_client 发出的格式一致。"""
 
         query: str
+        kb_id: Optional[str] = Field(
+            default=None, description="Knowledge base to read; default if omitted"
+        )
 
     @router.post(
         "/ext/retrieval",
@@ -1626,17 +1707,22 @@ def create_query_routes(
         需要通过 Authorization: Bearer {api_key} 认证。
         接受 {"query": "...", "top_k": 5}，
         返回 {"status": "success", "results": [{"content": ..., "file_path": ...}]}。
-        默认使用 kb1 知识库。
+        默认读取本部署的默认知识库；请求体可传 kb_id 指定。
         """
         # 校验 Bearer Token
-        if not authorization or authorization != f"Bearer {EXT_KB_TEST_API_KEY}":
-            raise HTTPException(
-                status_code=401, detail="Unauthorized: invalid or missing API key"
-            )
+        _require_ext_kb_key(authorization)
 
         param = QueryParam(mode="mix", top_k=req.top_k, chunk_top_k=req.top_k)
         try:
-            rag = await rag_manager.get_rag("kb1")
+            # A read endpoint must not bring a knowledge base into existence:
+            # a typo in kb_id would otherwise create an empty one and the
+            # caller would see "no results" instead of "no such base".
+            kb_id = req.kb_id or rag_manager.default_kb
+            rag = await rag_manager.get_rag_or_none(kb_id)
+            if rag is None:
+                raise HTTPException(
+                    status_code=404, detail=f"Knowledge base '{kb_id}' not found"
+                )
             result = await rag.aquery_data(req.query, param=param)
 
             if isinstance(result, dict) and result.get("status") == "success":
@@ -1650,6 +1736,11 @@ def create_query_routes(
                 if c.get("content")
             ]
             return {"status": "success", "results": results}
+        except HTTPException:
+            # A refusal (unknown knowledge base) must reach the caller as one.
+            # Swallowing it here reported "success, no results", which tells an
+            # operator the base was searched and found empty.
+            raise
         except Exception as e:
             logger.error(f"ext/retrieval 错误: {e}", exc_info=True)
             return {"status": "success", "results": []}
@@ -1668,17 +1759,19 @@ def create_query_routes(
         需要通过 Authorization: Bearer {api_key} 认证。
         接受 {"query": "..."}，
         返回 {"status": "success", "answer": "...", "references": [{"file_path": ...}]}。
-        默认使用 kb1 知识库。
+        默认读取本部署的默认知识库；请求体可传 kb_id 指定。
         """
         # 校验 Bearer Token
-        if not authorization or authorization != f"Bearer {EXT_KB_TEST_API_KEY}":
-            raise HTTPException(
-                status_code=401, detail="Unauthorized: invalid or missing API key"
-            )
+        _require_ext_kb_key(authorization)
 
         param = QueryParam(mode="mix", stream=False)
         try:
-            rag = await rag_manager.get_rag("kb1")
+            kb_id = req.kb_id or rag_manager.default_kb
+            rag = await rag_manager.get_rag_or_none(kb_id)
+            if rag is None:
+                raise HTTPException(
+                    status_code=404, detail=f"Knowledge base '{kb_id}' not found"
+                )
             result = await rag.aquery_llm(req.query, param=param)
 
             if isinstance(result, dict):
@@ -1694,6 +1787,8 @@ def create_query_routes(
                 if r.get("file_path")
             ]
             return {"status": "success", "answer": answer, "references": references}
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error(f"ext/rag 错误: {e}", exc_info=True)
             return {"status": "success", "answer": "", "references": []}

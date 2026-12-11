@@ -33,8 +33,14 @@ export default function PipelineStatusDialog({
   const [showCancelConfirm, setShowCancelConfirm] = useState(false)
   const historyRef = useRef<HTMLDivElement>(null)
 
-  // Reset position when dialog opens
-  useEffect(() => {
+  // Reset transient UI state when the dialog opens or closes. Done during
+  // render (comparing against the previous value) rather than in an effect:
+  // an effect renders one frame with the stale position first, and it forced a
+  // second render on every open. React re-runs the component immediately when
+  // state is adjusted this way, so no frame shows the old state.
+  const [wasOpen, setWasOpen] = useState(open)
+  if (wasOpen !== open) {
+    setWasOpen(open)
     if (open) {
       setPosition('center')
       setIsUserScrolled(false)
@@ -42,7 +48,7 @@ export default function PipelineStatusDialog({
       // Reset confirmation dialog state when main dialog closes
       setShowCancelConfirm(false)
     }
-  }, [open])
+  }
 
   // Handle scroll position
   useEffect(() => {

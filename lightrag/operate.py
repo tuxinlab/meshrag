@@ -28,6 +28,10 @@ from lightrag.utils import (
     use_llm_func_with_cache,
     update_chunk_cache_list,
     remove_think_tags,
+    is_truncated_response,
+    is_reasoning_only_answer,
+    reject_reasoning_only_answer,
+    strip_inline_reasoning,
     pick_by_weighted_polling,
     pick_by_vector_similarity,
     process_chunks_unified,
@@ -105,6 +109,36 @@ def chunking_by_token_size(
     chunk_overlap_token_size: int = 100,
     chunk_token_size: int = 1200,
 ) -> list[dict[str, Any]]:
+    # This is the default (strategy "F") chunker and the one every path that
+    # does not pick R/V/P lands on. Its window stride is
+    # ``chunk_token_size - chunk_overlap_token_size``: with overlap equal to
+    # the size that is zero (``range() arg 3 must not be zero``), and with a
+    # larger overlap the range is empty, so the document comes back with NO
+    # chunks and is reported as processed with nothing in it.
+    #
+    # The overlap is checked where it is actually used, not up front: callers
+    # that keep the default 100 while asking for a smaller window rely on the
+    # window path never being reached for their content (a delimiter split that
+    # fits), and rejecting their arguments would break working configurations.
+    if int(chunk_token_size) < 1:
+        raise ValueError(f"chunk_token_size must be >= 1, got {chunk_token_size!r}")
+    if int(chunk_overlap_token_size) < 0:
+        raise ValueError(
+            f"chunk_overlap_token_size must be non-negative, got "
+            f"{chunk_overlap_token_size!r}"
+        )
+
+    def _window_stride() -> int:
+        """The sliding-window step, refusing one that never advances."""
+        step = int(chunk_token_size) - int(chunk_overlap_token_size)
+        if step < 1:
+            raise ValueError(
+                f"chunk_overlap_token_size ({chunk_overlap_token_size!r}) must "
+                f"be smaller than chunk_token_size ({chunk_token_size!r}); "
+                "otherwise the window never advances and no chunks are produced"
+            )
+        return step
+
     tokens = tokenizer.encode(content)
     results: list[dict[str, Any]] = []
     if split_by_character:
@@ -129,9 +163,7 @@ def chunking_by_token_size(
             for chunk in raw_chunks:
                 _tokens = tokenizer.encode(chunk)
                 if len(_tokens) > chunk_token_size:
-                    for start in range(
-                        0, len(_tokens), chunk_token_size - chunk_overlap_token_size
-                    ):
+                    for start in range(0, len(_tokens), _window_stride()):
                         chunk_content = tokenizer.decode(
                             _tokens[start : start + chunk_token_size]
                         )
@@ -149,9 +181,7 @@ def chunking_by_token_size(
                 }
             )
     else:
-        for index, start in enumerate(
-            range(0, len(tokens), chunk_token_size - chunk_overlap_token_size)
-        ):
+        for index, start in enumerate(range(0, len(tokens), _window_stride())):
             chunk_content = tokenizer.decode(tokens[start : start + chunk_token_size])
             results.append(
                 {
@@ -233,7 +263,23 @@ async def _handle_entity_relation_summary(
                     global_config,
                     llm_response_cache,
                 )
-                return final_summary, True  # LLM was used for final summarization
+                if final_summary.strip():
+                    return final_summary, True  # LLM was used for final summarization
+                # The summary replaces every fragment it was asked to merge, so
+                # an empty one would erase them all. This is the shape a
+                # reasoning model returns when it emits only a trace: keep the
+                # raw fragments, trimmed to the same budget the summary had.
+                logger.warning(
+                    f"Summarizing {entity_or_relation_name}: empty summary, "
+                    "keeping the original descriptions"
+                )
+                kept = (
+                    truncate_list_by_token_size(
+                        current_list, lambda desc: desc, summary_context_size, tokenizer
+                    )
+                    or current_list[:1]
+                )
+                return separator.join(kept), llm_was_used
 
         # Need to split into chunks - Map phase
         # Ensure each chunk has minimum 2 descriptions to guarantee progress
@@ -288,11 +334,53 @@ async def _handle_entity_relation_summary(
                     global_config,
                     llm_response_cache,
                 )
-                new_summaries.append(summary)
+                if summary.strip():
+                    new_summaries.append(summary)
+                else:
+                    # Never merge a group into nothing. Keeping the first
+                    # fragment still shrinks the group (2+ -> 1), so the
+                    # map-reduce loop keeps making progress.
+                    logger.warning(
+                        f"Summarizing {entity_or_relation_name}: empty summary for "
+                        f"a group of {len(chunk)} descriptions, keeping the first"
+                    )
+                    new_summaries.append(chunk[0])
                 llm_was_used = True  # Mark that LLM was used in reduce phase
 
         # Update current list with new summaries for next iteration
         current_list = new_summaries
+
+
+def _role_llm_func(global_config: dict, role: str) -> callable:
+    """The callable for ``role``, falling back to the base LLM function.
+
+    Roles let an operator point extraction at a cheaper model than queries. The
+    fallback covers two cases: a config built before the role layer existed (no
+    ``role_llm_funcs`` key) and a role whose wrapper failed to build. A missing
+    role must never mean "no LLM", only "use the base one".
+    """
+    role_funcs = global_config.get("role_llm_funcs") or {}
+    func = role_funcs.get(role)
+    return func if func is not None else global_config["llm_model_func"]
+
+
+def _drop_reasoning_only_cache_hit(
+    cached_result: tuple[str, int] | None,
+) -> tuple[str, int] | None:
+    """Treat a cached reasoning-only answer as a cache miss.
+
+    Entries written before the cache write was guarded can hold a ``<think>``
+    trace with no answer after it. Serving one would replay it forever; a miss
+    regenerates the answer, and the regenerated one overwrites the entry (or the
+    generation raises, as for a fresh miss).
+    """
+    if cached_result is not None and is_reasoning_only_answer(cached_result[0]):
+        logger.warning(
+            " == LLM cache == Ignoring a cached query answer that carries only "
+            "a reasoning trace; regenerating it"
+        )
+        return None
+    return cached_result
 
 
 async def _summarize_descriptions(
@@ -313,7 +401,8 @@ async def _summarize_descriptions(
     Returns:
         Summarized description string
     """
-    use_llm_func: callable = global_config["llm_model_func"]
+    # Summarization is document-understanding work, so it runs the extract role.
+    use_llm_func: callable = _role_llm_func(global_config, "extract")
     # Apply higher priority (8) to entity/relation summary tasks
     use_llm_func = partial(use_llm_func, _priority=8)
 
@@ -926,6 +1015,149 @@ async def _get_cached_extraction_results(
         f"Found {valid_entries} valid cache entries, {len(sorted_cached_results)} chunks with results"
     )
     return sorted_cached_results  # each item: list(extraction_result, create_time)
+
+
+async def _process_json_extraction_result(
+    result: str,
+    chunk_key: str,
+    timestamp: int,
+    file_path: str = "unknown_source",
+) -> tuple[dict, dict]:
+    """Parse a JSON-mode extraction result into the same shape as the delimiter path.
+
+    Uses ``json_repair`` rather than ``json.loads``: weaker models routinely emit
+    trailing commas, unquoted keys or a truncated tail, and dropping the whole
+    chunk's extraction over a single syntax slip is far more costly than
+    repairing it. A result that cannot be repaired yields empty dicts and a
+    warning, matching the delimiter path's behaviour for malformed output.
+    """
+    maybe_nodes = defaultdict(list)
+    maybe_edges = defaultdict(list)
+
+    try:
+        parsed = json_repair.loads(result)
+    except Exception as e:
+        logger.warning(f"{chunk_key}: failed to parse JSON extraction result: {e}")
+        return dict(maybe_nodes), dict(maybe_edges)
+
+    if not isinstance(parsed, dict):
+        logger.warning(
+            f"{chunk_key}: JSON extraction result is not an object "
+            f"(got {type(parsed).__name__})"
+        )
+        return dict(maybe_nodes), dict(maybe_edges)
+
+    # Accept the documented keys plus the common near-misses a model invents.
+    raw_entities = parsed.get("entities") or parsed.get("entity") or []
+    raw_relations = (
+        parsed.get("relations")
+        or parsed.get("relationships")
+        or parsed.get("relation")
+        or []
+    )
+
+    for item in raw_entities if isinstance(raw_entities, list) else []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("entity_name") or item.get("name") or "").strip()
+        if not name:
+            continue
+        entity_type = str(item.get("entity_type") or "Other").strip() or "Other"
+        description = str(
+            item.get("description") or item.get("entity_description") or ""
+        ).strip()
+        if not description:
+            # An entity with no description contributes no retrievable text.
+            continue
+        # Normalize exactly as the delimiter path does, so the merge stage sees
+        # one record shape regardless of which mode produced it.
+        entity_name = sanitize_and_normalize_extracted_text(
+            name, remove_inner_quotes=True
+        )
+        if not entity_name or not entity_name.strip():
+            continue
+        entity_type = sanitize_and_normalize_extracted_text(
+            entity_type, remove_inner_quotes=True
+        )
+        if not entity_type.strip() or any(
+            char in entity_type for char in ["'", "(", ")", "<", ">", "|", "/", "\\"]
+        ):
+            continue
+        if "," in entity_type:
+            tokens = [t.strip() for t in entity_type.split(",") if t.strip()]
+            if not tokens:
+                continue
+            entity_type = tokens[0]
+        entity_type = entity_type.replace(" ", "").lower()
+
+        entity_description = sanitize_and_normalize_extracted_text(description)
+        if not entity_description.strip():
+            continue
+        maybe_nodes[entity_name].append(
+            {
+                "entity_name": entity_name,
+                "entity_type": entity_type,
+                "description": entity_description,
+                "source_id": chunk_key,
+                "file_path": file_path,
+                "timestamp": timestamp,
+            }
+        )
+
+    for item in raw_relations if isinstance(raw_relations, list) else []:
+        if not isinstance(item, dict):
+            continue
+        src = str(item.get("source_entity") or item.get("source") or "").strip()
+        tgt = str(item.get("target_entity") or item.get("target") or "").strip()
+        if not src or not tgt:
+            continue
+        keywords = item.get("relationship_keywords") or item.get("keywords") or ""
+        if isinstance(keywords, list):
+            keywords = ",".join(str(k).strip() for k in keywords if str(k).strip())
+        description = str(
+            item.get("description") or item.get("relationship_description") or ""
+        ).strip()
+        if not description:
+            # An empty description breaks the merge phase downstream.
+            continue
+        # Run the same cleaning pipeline the delimiter path applies, so both
+        # modes produce identical records for the merge stage.
+        source = sanitize_and_normalize_extracted_text(src, remove_inner_quotes=True)
+        target = sanitize_and_normalize_extracted_text(tgt, remove_inner_quotes=True)
+        edge_description = sanitize_and_normalize_extracted_text(description)
+        if not source or not target or not edge_description.strip():
+            continue
+        edge_keywords = sanitize_and_normalize_extracted_text(
+            str(keywords), remove_inner_quotes=True
+        ).replace("，", ",")
+        maybe_edges[tuple(sorted((source, target)))].append(
+            {
+                "src_id": source,
+                "tgt_id": target,
+                # The merge stage sums weights to rank relations and expects
+                # the key to exist; the delimiter path takes it from a field
+                # the model may append and defaults to 1.0.
+                "weight": 1.0,
+                "description": edge_description,
+                "keywords": edge_keywords,
+                "source_id": chunk_key,
+                "file_path": file_path,
+                "timestamp": timestamp,
+            }
+        )
+
+    return dict(maybe_nodes), dict(maybe_edges)
+
+
+def _looks_like_json_extraction_result(result: str) -> bool:
+    """Whether a cached model response was produced in JSON mode.
+
+    Extraction results are cached across runs, so a cache entry written before
+    JSON mode was enabled (or by the delimiter prompt) must keep being parsed
+    by the delimiter path even when the current configuration says JSON.
+    """
+    stripped = result.lstrip()
+    return stripped.startswith("{") or stripped.startswith("[")
 
 
 async def _process_extraction_result(
@@ -2864,8 +3096,15 @@ async def extract_entities(
                     "User cancelled during entity extraction"
                 )
 
-    use_llm_func: callable = global_config["llm_model_func"]
+    # Entity/relation extraction is the bulk of ingestion cost, so it gets its
+    # own role and can run on a cheaper model than queries.
+    use_llm_func: callable = _role_llm_func(global_config, "extract")
     entity_extract_max_gleaning = global_config["entity_extract_max_gleaning"]
+
+    # JSON mode is opt-in via configuration and falls back per-response: a cache
+    # entry written in the delimiter format must still parse correctly, so the
+    # decision is made on the response text, not on the flag alone.
+    use_json_extraction = bool(global_config.get("entity_extraction_use_json", False))
 
     ordered_chunks = list(chunks.items())
     # add language and example number params to prompt
@@ -2874,24 +3113,71 @@ async def extract_entities(
         "entity_types", DEFAULT_ENTITY_TYPES
     )
 
-    examples = "\n".join(PROMPTS["entity_extraction_examples"])
+    if use_json_extraction:
+        json_examples = "\n".join(PROMPTS["entity_extraction_json_examples"])
+        context_base = dict(
+            entity_types=", ".join(entity_types),
+            examples=json_examples,
+            language=language,
+        )
+        system_prompt_keys = {
+            "initial": "entity_extraction_json_system_prompt",
+            "continue": "entity_continue_extraction_json_user_prompt",
+            "user": "entity_extraction_json_user_prompt",
+        }
+    else:
+        examples = "\n".join(PROMPTS["entity_extraction_examples"])
 
-    example_context_base = dict(
-        tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
-        completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
-        entity_types=", ".join(entity_types),
-        language=language,
-    )
-    # add example's format
-    examples = examples.format(**example_context_base)
+        example_context_base = dict(
+            tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
+            completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
+            entity_types=", ".join(entity_types),
+            language=language,
+        )
+        # add example's format
+        examples = examples.format(**example_context_base)
 
-    context_base = dict(
-        tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
-        completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
-        entity_types=",".join(entity_types),
-        examples=examples,
-        language=language,
-    )
+        context_base = dict(
+            tuple_delimiter=PROMPTS["DEFAULT_TUPLE_DELIMITER"],
+            completion_delimiter=PROMPTS["DEFAULT_COMPLETION_DELIMITER"],
+            entity_types=",".join(entity_types),
+            examples=examples,
+            language=language,
+        )
+        system_prompt_keys = {
+            "initial": "entity_extraction_system_prompt",
+            "continue": "entity_continue_extraction_user_prompt",
+            "user": "entity_extraction_user_prompt",
+        }
+
+    async def _parse_extraction(
+        result: str, chunk_key: str, timestamp: int, file_path: str
+    ) -> tuple[dict, dict]:
+        """Parse one extraction response, choosing the parser by its shape.
+
+        The choice is per-response rather than per-run: cached results survive
+        across configuration changes, so a delimiter-format cache entry must
+        still parse after JSON mode is switched on (and vice versa).
+        """
+        if _looks_like_json_extraction_result(result):
+            return await _process_json_extraction_result(
+                result, chunk_key, timestamp, file_path
+            )
+        return await _process_extraction_result(
+            result,
+            chunk_key,
+            timestamp,
+            file_path,
+            # In JSON mode context_base carries no delimiters; fall back to the
+            # protocol defaults so a stray delimiter-format response (a cache
+            # hit from before the switch) still parses.
+            tuple_delimiter=context_base.get(
+                "tuple_delimiter", PROMPTS["DEFAULT_TUPLE_DELIMITER"]
+            ),
+            completion_delimiter=context_base.get(
+                "completion_delimiter", PROMPTS["DEFAULT_COMPLETION_DELIMITER"]
+            ),
+        )
 
     processed_chunks = 0
     total_chunks = len(ordered_chunks)
@@ -2916,15 +3202,15 @@ async def extract_entities(
 
         # Get initial extraction
         # Format system prompt without input_text for each chunk (enables OpenAI prompt caching across chunks)
-        entity_extraction_system_prompt = PROMPTS[
-            "entity_extraction_system_prompt"
-        ].format(**context_base)
+        entity_extraction_system_prompt = PROMPTS[system_prompt_keys["initial"]].format(
+            **context_base
+        )
         # Format user prompts with input_text for each chunk
-        entity_extraction_user_prompt = PROMPTS["entity_extraction_user_prompt"].format(
+        entity_extraction_user_prompt = PROMPTS[system_prompt_keys["user"]].format(
             **{**context_base, "input_text": content}
         )
         entity_continue_extraction_user_prompt = PROMPTS[
-            "entity_continue_extraction_user_prompt"
+            system_prompt_keys["continue"]
         ].format(**{**context_base, "input_text": content})
 
         final_result, timestamp = await use_llm_func_with_cache(
@@ -2942,13 +3228,8 @@ async def extract_entities(
         )
 
         # Process initial extraction with file path
-        maybe_nodes, maybe_edges = await _process_extraction_result(
-            final_result,
-            chunk_key,
-            timestamp,
-            file_path,
-            tuple_delimiter=context_base["tuple_delimiter"],
-            completion_delimiter=context_base["completion_delimiter"],
+        maybe_nodes, maybe_edges = await _parse_extraction(
+            final_result, chunk_key, timestamp, file_path
         )
 
         # Process additional gleaning results only 1 time when entity_extract_max_gleaning is greater than zero.
@@ -2985,13 +3266,8 @@ async def extract_entities(
                 )
 
                 # Process gleaning result separately with file path
-                glean_nodes, glean_edges = await _process_extraction_result(
-                    glean_result,
-                    chunk_key,
-                    timestamp,
-                    file_path,
-                    tuple_delimiter=context_base["tuple_delimiter"],
-                    completion_delimiter=context_base["completion_delimiter"],
+                glean_nodes, glean_edges = await _parse_extraction(
+                    glean_result, chunk_key, timestamp, file_path
                 )
 
                 # Merge results - compare description lengths to choose better version
@@ -3174,7 +3450,8 @@ async def kg_query(
     if query_param.model_func:
         use_model_func = query_param.model_func
     else:
-        use_model_func = global_config["llm_model_func"]
+        # Keyword extraction has its own role; a per-query override still wins.
+        use_model_func = _role_llm_func(global_config, "keyword")
         # Apply higher priority (5) to query relation LLM function
         use_model_func = partial(use_model_func, _priority=5)
 
@@ -3277,8 +3554,10 @@ async def kg_query(
         query_param.model_func_id or "",
     )
 
-    cached_result = await handle_cache(
-        hashing_kv, args_hash, user_query, query_param.mode, cache_type="query"
+    cached_result = _drop_reasoning_only_cache_hit(
+        await handle_cache(
+            hashing_kv, args_hash, user_query, query_param.mode, cache_type="query"
+        )
     )
 
     if cached_result is not None:
@@ -3288,15 +3567,37 @@ async def kg_query(
         )
         response = cached_response
     else:
-        response = await use_model_func(
+        # Answer generation is a different role from keyword extraction: an
+        # operator may run keywords on a small model and answers on a large
+        # one, and reusing the keyword function here silently ignored that.
+        if query_param.model_func:
+            answer_func = query_param.model_func
+        else:
+            answer_func = _role_llm_func(global_config, "query")
+            answer_func = partial(answer_func, _priority=5)
+        response = await answer_func(
             user_query,
             system_prompt=sys_prompt,
             history_messages=query_param.conversation_history,
             enable_cot=True,
             stream=query_param.stream,
         )
+        # A reasoning trace with no answer is a failed generation, not an
+        # answer: reject it before it is cached and replayed as the result.
+        reject_reasoning_only_answer(response)
+        # A trace INLINE in the content (models that do not use the provider's
+        # reasoning field) is stripped here: otherwise it is returned and
+        # cached as part of the answer, and every later identical query is
+        # served the model reasoning out loud.
+        response = strip_inline_reasoning(response)
 
-        if hashing_kv and hashing_kv.global_config.get("enable_llm_cache"):
+        # A truncated answer is partial by construction; caching it would serve
+        # the cut-off text to every later identical query.
+        if (
+            hashing_kv
+            and hashing_kv.global_config.get("enable_llm_cache")
+            and not is_truncated_response(response)
+        ):
             queryparam_dict = {
                 "mode": query_param.mode,
                 "response_type": query_param.response_type,
@@ -3434,7 +3735,7 @@ async def extract_keywords_only(
     if param.model_func:
         use_model_func = param.model_func
     else:
-        use_model_func = global_config["llm_model_func"]
+        use_model_func = _role_llm_func(global_config, "keyword")
         # Apply higher priority (5) to query relation LLM function
         use_model_func = partial(use_model_func, _priority=5)
 
@@ -3455,8 +3756,10 @@ async def extract_keywords_only(
     hl_keywords = keywords_data.get("high_level_keywords", [])
     ll_keywords = keywords_data.get("low_level_keywords", [])
 
-    # 6. Cache only the processed keywords with cache type
-    if hl_keywords or ll_keywords:
+    # 6. Cache only the processed keywords with cache type. A truncated response
+    # may still repair into something keyword-shaped; caching that would pin
+    # the cut-off keywords for this query even after the token budget is raised.
+    if (hl_keywords or ll_keywords) and not is_truncated_response(result):
         cache_data = {
             "high_level_keywords": hl_keywords,
             "low_level_keywords": ll_keywords,
@@ -3509,41 +3812,90 @@ async def _get_vector_context(
 
     Returns:
         List of text chunks with metadata
+
+    Raises:
+        Whatever the vector backend raises. A failing vector search used to be
+        logged and turned into an empty result list, which made an unreachable
+        or misconfigured store indistinguishable from "the corpus has nothing
+        relevant" — the caller then answered from the graph alone (or reported
+        no-results) while the operator saw a healthy server. Letting the error
+        propagate makes the query fail loudly instead.
     """
-    try:
-        # Use chunk_top_k if specified, otherwise fall back to top_k
-        search_top_k = query_param.chunk_top_k or query_param.top_k
-        cosine_threshold = chunks_vdb.cosine_better_than_threshold
+    # Use chunk_top_k if specified, otherwise fall back to top_k
+    search_top_k = query_param.chunk_top_k or query_param.top_k
+    cosine_threshold = chunks_vdb.cosine_better_than_threshold
 
-        results = await chunks_vdb.query(
-            query, top_k=search_top_k, query_embedding=query_embedding
-        )
-        if not results:
-            logger.info(
-                f"Naive query: 0 chunks (chunk_top_k:{search_top_k} cosine:{cosine_threshold})"
-            )
-            return []
-
-        valid_chunks = []
-        for result in results:
-            if "content" in result:
-                chunk_with_metadata = {
-                    "content": result["content"],
-                    "created_at": result.get("created_at", None),
-                    "file_path": result.get("file_path", "unknown_source"),
-                    "source_type": "vector",  # Mark the source type
-                    "chunk_id": result.get("id"),  # Add chunk_id for deduplication
-                }
-                valid_chunks.append(chunk_with_metadata)
-
+    results = await chunks_vdb.query(
+        query, top_k=search_top_k, query_embedding=query_embedding
+    )
+    if not results:
         logger.info(
-            f"Naive query: {len(valid_chunks)} chunks (chunk_top_k:{search_top_k} cosine:{cosine_threshold})"
+            f"Naive query: 0 chunks (chunk_top_k:{search_top_k} cosine:{cosine_threshold})"
         )
-        return valid_chunks
-
-    except Exception as e:
-        logger.error(f"Error in _get_vector_context: {e}")
         return []
+
+    valid_chunks = []
+    for result in results:
+        if "content" in result:
+            chunk_with_metadata = {
+                "content": result["content"],
+                "created_at": result.get("created_at", None),
+                "file_path": result.get("file_path", "unknown_source"),
+                "source_type": "vector",  # Mark the source type
+                "chunk_id": result.get("id"),  # Add chunk_id for deduplication
+            }
+            valid_chunks.append(chunk_with_metadata)
+
+    logger.info(
+        f"Naive query: {len(valid_chunks)} chunks (chunk_top_k:{search_top_k} cosine:{cosine_threshold})"
+    )
+    return valid_chunks
+
+
+def _kg_keyword_fallback(mode: str, ll_keywords: str, hl_keywords: str) -> str | None:
+    """Which cross-level fallback a KG search needs, if any.
+
+    Returns ``"entities_by_high_level_keywords"``,
+    ``"relationships_by_low_level_keywords"`` or ``None``.
+    """
+    if mode in ("local", "hybrid", "mix") and not ll_keywords and hl_keywords:
+        return "entities_by_high_level_keywords"
+    if mode == "global" and not hl_keywords and ll_keywords:
+        return "relationships_by_low_level_keywords"
+    return None
+
+
+def _resolve_kg_search_queries(
+    mode: str, ll_keywords: str, hl_keywords: str
+) -> tuple[str, str]:
+    """Return ``(entity_query, relation_query)``; "" skips that store.
+
+    ``local`` owns the entity store, ``global`` the relationship store, and
+    ``hybrid`` / ``mix`` both. Low-level keywords normally drive the entity
+    search and high-level keywords the relationship search.
+
+    When keyword extraction leaves a mode's own list empty, the other list
+    stands in for it on the SAME store, so a mode never falls through to a
+    store it does not own.
+    """
+    entity_query = ll_keywords if mode in ("local", "hybrid", "mix") else ""
+    relation_query = hl_keywords if mode in ("global", "hybrid", "mix") else ""
+
+    fallback = _kg_keyword_fallback(mode, ll_keywords, hl_keywords)
+    if fallback == "entities_by_high_level_keywords":
+        entity_query = hl_keywords
+        logger.warning(
+            "low_level_keywords is empty: querying entities with "
+            "high_level_keywords instead (mode=%s)",
+            mode,
+        )
+    elif fallback == "relationships_by_low_level_keywords":
+        relation_query = ll_keywords
+        logger.warning(
+            "high_level_keywords is empty: querying relationships with "
+            "low_level_keywords instead (mode=global)"
+        )
+    return entity_query, relation_query
 
 
 async def _perform_kg_search(
@@ -3591,8 +3943,21 @@ async def _perform_kg_search(
     hl_embedding = None
 
     mode = query_param.mode
-    need_ll = mode in ("local", "hybrid", "mix") and bool(ll_keywords)
-    need_hl = mode in ("global", "hybrid", "mix") and bool(hl_keywords)
+
+    # Resolve where each keyword list is searched before the branches below, so
+    # an empty list cannot silently change which store a mode queries. Weaker
+    # models routinely return only high_level_keywords, which used to make
+    # ``local`` fall into the hybrid branch and run a relationship search — i.e.
+    # a silent global query — while ``hybrid``/``mix`` never queried entities.
+    entity_query, relation_query = _resolve_kg_search_queries(
+        mode, ll_keywords, hl_keywords
+    )
+    need_ll = bool(entity_query)
+    need_hl = bool(relation_query)
+    if entity_query != ll_keywords and entity_query:
+        ll_keywords = entity_query
+    if relation_query != hl_keywords and relation_query:
+        hl_keywords = relation_query
 
     if actual_embedding_func:
         texts_to_embed: list[str] = []
@@ -3630,27 +3995,11 @@ async def _perform_kg_search(
             except Exception as e:
                 logger.warning(f"Failed to batch pre-compute embeddings: {e}")
 
-    # Handle local and global modes
-    if query_param.mode == "local" and len(ll_keywords) > 0:
-        local_entities, local_relations = await _get_node_data(
-            ll_keywords,
-            knowledge_graph_inst,
-            entities_vdb,
-            query_param,
-            query_embedding=ll_embedding,
-        )
-
-    elif query_param.mode == "global" and len(hl_keywords) > 0:
-        global_relations, global_entities = await _get_edge_data(
-            hl_keywords,
-            knowledge_graph_inst,
-            relationships_vdb,
-            query_param,
-            query_embedding=hl_embedding,
-        )
-
-    else:  # hybrid or mix mode
-        if len(ll_keywords) > 0:
+    # Handle each mode by the store it OWNS, not by which keyword list happened
+    # to be non-empty. Branching on list length is what made local-with-no-LL
+    # fall into the hybrid branch and silently become a global query.
+    if mode == "local":
+        if need_ll:
             local_entities, local_relations = await _get_node_data(
                 ll_keywords,
                 knowledge_graph_inst,
@@ -3658,7 +4007,27 @@ async def _perform_kg_search(
                 query_param,
                 query_embedding=ll_embedding,
             )
-        if len(hl_keywords) > 0:
+
+    elif mode == "global":
+        if need_hl:
+            global_relations, global_entities = await _get_edge_data(
+                hl_keywords,
+                knowledge_graph_inst,
+                relationships_vdb,
+                query_param,
+                query_embedding=hl_embedding,
+            )
+
+    else:  # hybrid or mix mode
+        if need_ll:
+            local_entities, local_relations = await _get_node_data(
+                ll_keywords,
+                knowledge_graph_inst,
+                entities_vdb,
+                query_param,
+                query_embedding=ll_embedding,
+            )
+        if need_hl:
             global_relations, global_entities = await _get_edge_data(
                 hl_keywords,
                 knowledge_graph_inst,
@@ -4029,6 +4398,157 @@ async def _merge_all_chunks(
     return merged_chunks
 
 
+async def _attach_content_headings(
+    chunks: list[dict], text_chunks_db: BaseKVStorage | None, tokenizer
+) -> None:
+    """Backfill ``content_headings`` onto chunks in place.
+
+    Paragraph-semantic chunking stores each chunk's heading path, but the vector
+    store does not carry it and the round-robin merge drops it, so the path is
+    looked up by ``chunk_id`` in the text-chunk storage. Only chunks with a real
+    parent chain get the field, keeping the JSON sent to the model tight.
+
+    Giving the model the section path is what lets it tell a definition in
+    "1.2 Scope" from the same words in "4.1 Limitations" — the whole point of
+    chunking by heading in the first place.
+    """
+    if not text_chunks_db or not chunks:
+        return
+    try:
+        from lightrag.chunk_schema import format_parent_headings
+
+        chunk_ids = [c.get("chunk_id") for c in chunks]
+        chunk_data_list = await text_chunks_db.get_by_ids(chunk_ids)
+        for chunk, data in zip(chunks, chunk_data_list):
+            if not isinstance(data, dict):
+                continue
+            # Prefer the stored nested heading block; fall back to the flat
+            # parent path for chunks written before the sidecar existed.
+            path = format_parent_headings(data)
+            if not path:
+                heading = data.get("heading")
+                if isinstance(heading, dict):
+                    parent = heading.get("parent_headings") or []
+                    own = heading.get("heading")
+                    parts = [str(p) for p in parent if p]
+                    if own:
+                        parts.append(str(own))
+                    path = " → ".join(parts)
+            if path:
+                chunk["content_headings"] = path
+    except Exception as e:
+        # Heading metadata is an enhancement; losing it must not fail a query.
+        logger.debug(f"Could not attach content headings: {e}")
+
+
+def _enforce_rendered_context_budget(
+    result: str,
+    kg_context_template: str,
+    entities_str: str,
+    relations_str: str,
+    chunks_context: list[dict],
+    reference_list: list[dict],
+    truncated_chunks: list[dict],
+    max_total_tokens: int,
+    sys_prompt_tokens: int,
+    query_tokens: int,
+    tokenizer,
+) -> tuple[str, str | None, list[dict], list[dict], list[dict]]:
+    """Trim chunks until the RENDERED context actually fits the budget.
+
+    The upstream-of-this-check estimates subtract a fixed buffer and never count
+    the reference list, JSON framing or separators, so a context could pass the
+    estimate and still overflow the model's window — where it is truncated
+    silently, dropping exactly the evidence the answer needed.
+
+    Chunks are dropped from the tail (lowest ranked) one at a time, and the
+    chunk list and reference list are rebuilt together so a citation can never
+    point at a chunk that was removed. Returns
+    ``(rendered, failure_message, chunks_context, reference_list, truncated)``;
+    ``failure_message`` is non-None when not even one chunk fits.
+    """
+    budget = max_total_tokens - sys_prompt_tokens - query_tokens
+    if budget <= 0:
+        return (
+            result,
+            f"Token budget exhausted: the system prompt and query alone need "
+            f"{sys_prompt_tokens + query_tokens} tokens of a "
+            f"{max_total_tokens}-token budget.",
+            chunks_context,
+            reference_list,
+            truncated_chunks,
+        )
+
+    def _render(chunks_ctx: list[dict], refs: list[dict]) -> str:
+        text_units = "\n".join(
+            json.dumps(unit, ensure_ascii=False) for unit in chunks_ctx
+        )
+        refs_str = "\n".join(
+            f"[{ref['reference_id']}] {ref['file_path']}"
+            for ref in refs
+            if ref.get("reference_id")
+        )
+        return kg_context_template.format(
+            entities_str=entities_str,
+            relations_str=relations_str,
+            text_chunks_str=text_units,
+            reference_list_str=refs_str,
+        )
+
+    rendered = result
+    used = len(tokenizer.encode(rendered))
+    if used <= budget:
+        return rendered, None, chunks_context, reference_list, truncated_chunks
+
+    logger.warning(
+        f"Rendered context is {used} tokens against a {budget}-token budget; "
+        f"dropping lowest-ranked chunks"
+    )
+
+    current_chunks = list(chunks_context)
+    current_refs = list(reference_list)
+    current_truncated = list(truncated_chunks)
+    while current_chunks and used > budget:
+        current_chunks.pop()
+        current_truncated.pop()
+        # Rebuild the reference list from what remains, so no citation dangles.
+        remaining_ids = {
+            str(chunk.get("reference_id"))
+            for chunk in current_chunks
+            if chunk.get("reference_id") is not None
+        }
+        current_refs = [
+            ref for ref in current_refs if str(ref.get("reference_id")) in remaining_ids
+        ]
+        rendered = _render(current_chunks, current_refs)
+        used = len(tokenizer.encode(rendered))
+
+    if used > budget:
+        return (
+            rendered,
+            f"Token budget exhausted even after dropping every chunk: "
+            f"{used} tokens needed against a {budget}-token budget. Increase "
+            f"MAX_TOTAL_TOKENS or reduce the query size.",
+            chunks_context,
+            reference_list,
+            truncated_chunks,
+        )
+
+    if not current_chunks:
+        # Everything was dropped; the KG entities/relations alone are over
+        # budget. Report rather than sending a prompt that will be truncated.
+        return (
+            rendered,
+            f"Token budget exhausted: the knowledge-graph context alone exceeds "
+            f"the {budget}-token budget.",
+            chunks_context,
+            reference_list,
+            truncated_chunks,
+        )
+
+    return rendered, None, current_chunks, current_refs, current_truncated
+
+
 async def _build_context_str(
     entities_context: list[dict],
     relations_context: list[dict],
@@ -4139,8 +4659,30 @@ async def _build_context_str(
             {
                 "reference_id": chunk["reference_id"],
                 "content": chunk["content"],
+                # Carried through when the chunker recorded it; a merged dict
+                # update below backfills it for vector-sourced chunks too.
+                **(
+                    {"content_headings": chunk["content_headings"]}
+                    if chunk.get("content_headings")
+                    else {}
+                ),
             }
         )
+
+    # Attach the section path from the text-chunk store. Vector chunks never
+    # carry it, and the round-robin merge drops it from graph chunks, so without
+    # this the heading recorded at chunking time never reaches the model.
+    # (Callers backfill merged_chunks beforehand; this mirrors the field onto the
+    # projection actually serialized into the prompt.)
+    by_ref = {
+        str(c.get("reference_id")): c.get("content_headings")
+        for c in truncated_chunks
+        if c.get("content_headings")
+    }
+    for entry in chunks_context:
+        headings = by_ref.get(str(entry.get("reference_id")))
+        if headings:
+            entry["content_headings"] = headings
 
     text_units_str = "\n".join(
         json.dumps(text_unit, ensure_ascii=False) for text_unit in chunks_context
@@ -4193,6 +4735,39 @@ async def _build_context_str(
         text_chunks_str=text_units_str,
         reference_list_str=reference_list_str,
     )
+
+    # Final measurement of the ACTUAL rendered context. Everything above works
+    # from estimates, and estimates miss the separators, JSON framing and
+    # reference list, so a context that "fit" could still overflow the model's
+    # window and be silently truncated upstream. Trim chunks until the rendered
+    # text fits; if even one chunk cannot fit, report a budget failure instead
+    # of sending an oversized prompt.
+    result, budget_status, chunks_context, reference_list, truncated_chunks = (
+        _enforce_rendered_context_budget(
+            result=result,
+            kg_context_template=kg_context_template,
+            entities_str=entities_str,
+            relations_str=relations_str,
+            chunks_context=chunks_context,
+            reference_list=reference_list,
+            truncated_chunks=truncated_chunks,
+            max_total_tokens=max_total_tokens,
+            sys_prompt_tokens=sys_prompt_tokens,
+            query_tokens=query_tokens,
+            tokenizer=tokenizer,
+        )
+    )
+    if budget_status is not None:
+        final_data = convert_to_user_format(
+            [],
+            [],
+            [],
+            [],
+            query_param.mode,
+        )
+        final_data["status"] = "failure"
+        final_data["message"] = budget_status
+        return "", final_data
 
     # Always return both context and complete data structure (unified approach)
     logger.debug(
@@ -4314,6 +4889,10 @@ async def _build_query_context(
         return None
 
     # Stage 4: Build final LLM context with dynamic token processing
+    # Backfill the section path before the context is assembled: vector chunks
+    # never carry it and the round-robin merge drops it from graph chunks, so
+    # without this the heading recorded at chunking time never reaches the model.
+    await _attach_content_headings(merged_chunks, text_chunks_db, None)
     # _build_context_str now always returns tuple[str, dict]
     context, raw_data = await _build_context_str(
         entities_context=truncation_result["entities_context"],
@@ -5002,7 +5581,8 @@ async def naive_query(
     if query_param.model_func:
         use_model_func = query_param.model_func
     else:
-        use_model_func = global_config["llm_model_func"]
+        # Answer generation runs the query role.
+        use_model_func = _role_llm_func(global_config, "query")
         # Apply higher priority (5) to query relation LLM function
         use_model_func = partial(use_model_func, _priority=5)
 
@@ -5161,8 +5741,10 @@ async def naive_query(
         query_param.enable_rerank,
         query_param.model_func_id or "",
     )
-    cached_result = await handle_cache(
-        hashing_kv, args_hash, user_query, query_param.mode, cache_type="query"
+    cached_result = _drop_reasoning_only_cache_hit(
+        await handle_cache(
+            hashing_kv, args_hash, user_query, query_param.mode, cache_type="query"
+        )
     )
     if cached_result is not None:
         cached_response, _ = cached_result  # Extract content, ignore timestamp
@@ -5178,8 +5760,22 @@ async def naive_query(
             enable_cot=True,
             stream=query_param.stream,
         )
+        # A reasoning trace with no answer is a failed generation, not an
+        # answer: reject it before it is cached and replayed as the result.
+        reject_reasoning_only_answer(response)
+        # A trace INLINE in the content (models that do not use the provider's
+        # reasoning field) is stripped here: otherwise it is returned and
+        # cached as part of the answer, and every later identical query is
+        # served the model reasoning out loud.
+        response = strip_inline_reasoning(response)
 
-        if hashing_kv and hashing_kv.global_config.get("enable_llm_cache"):
+        # A truncated answer is partial by construction; caching it would serve
+        # the cut-off text to every later identical query.
+        if (
+            hashing_kv
+            and hashing_kv.global_config.get("enable_llm_cache")
+            and not is_truncated_response(response)
+        ):
             queryparam_dict = {
                 "mode": query_param.mode,
                 "response_type": query_param.response_type,

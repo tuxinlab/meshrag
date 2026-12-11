@@ -2,9 +2,30 @@ import * as React from 'react'
 import * as AlertDialogPrimitive from '@radix-ui/react-alert-dialog'
 
 import { cn } from '@/lib/utils'
+import { useReleaseStaleScrollLock } from './useReleaseStaleScrollLock'
 import { buttonVariants } from '@/components/ui/Button'
 
-const AlertDialog = AlertDialogPrimitive.Root
+/**
+ * Keep a Radix dialog's scroll lock from outliving the dialog.
+ *
+ * While a dialog is open, Radix sets `pointer-events: none` on <body> (the
+ * scroll lock) and clears it on close. When the close follows an action that
+ * awaits the server -- creating or deleting a knowledge base -- the clear can
+ * be missed, and <body> keeps `pointer-events: none`: the page looks normal
+ * but every click lands on <html>, so the whole UI stops responding until a
+ * reload. The library's own cleanup is not something this app can fix, so the
+ * lock is watched here: once no dialog is open, a stale lock is released.
+ *
+ * It only ever removes the exact value Radix set, and only when nothing else
+ * is open, so it cannot fight a dialog that is still up.
+ */
+const AlertDialog = ({
+  open,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof AlertDialogPrimitive.Root>) => {
+  useReleaseStaleScrollLock(open)
+  return <AlertDialogPrimitive.Root open={open} {...props} />
+}
 
 const AlertDialogTrigger = AlertDialogPrimitive.Trigger
 

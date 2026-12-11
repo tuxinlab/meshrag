@@ -23,7 +23,6 @@ import {
 } from '@/components/ui/Dialog'
 import {
   AlertDialog,
-  AlertDialogAction,
   AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
@@ -380,11 +379,26 @@ export default function KnowledgeBaseManager() {
           </div>
           <AlertDialogFooter>
             <AlertDialogCancel>{t('common.cancel')}</AlertDialogCancel>
-            <AlertDialogAction onClick={handleDelete} disabled={deleteConfirm.toLowerCase() !== 'yes'}>
+            {/*
+              A plain action button, not AlertDialogAction: that one closes the
+              dialog as soon as it is clicked, and this handler has to await the
+              server. The dialog went away while the request was in flight and
+              the scroll-lock it installs on <body> was not always released
+              with it -- the page stayed visible but every click landed on
+              <html> (body had pointer-events: none), so the sidebar stopped
+              working until a reload. Keeping the dialog open for the duration
+              of the request makes the lock's lifetime match the dialog's, and
+              the button reports progress instead of vanishing.
+            */}
+            <Button
+              variant="destructive"
+              onClick={handleDelete}
+              disabled={deleteConfirm.toLowerCase() !== 'yes' || isDeleting}
+            >
               {isDeleting
                 ? t('header.kbDeleting', { defaultValue: 'Deleting' })
                 : t('common.delete')}
-            </AlertDialogAction>
+            </Button>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

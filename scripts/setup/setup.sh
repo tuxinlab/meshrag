@@ -2455,7 +2455,7 @@ security_check_env_file() {
         "AUTH_ACCOUNTS is set but TOKEN_SECRET is missing." \
         "Set a non-empty JWT signing secret before enabling account-based authentication."
       findings=$((findings + 1))
-    elif [[ "$token_secret" == "lightrag-jwt-default-secret" ]]; then
+    elif [[ "$token_secret" == "lightrag-jwt-default-secret-key!" ]]; then
       report_security_issue \
         "TOKEN_SECRET still uses the built-in default value." \
         "Generate a unique JWT signing secret and update TOKEN_SECRET."

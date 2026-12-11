@@ -1,8 +1,9 @@
 import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useAuthStore } from '@/stores/state'
+import { useAuthStore, useBackendState } from '@/stores/state'
 import { useSettingsStore } from '@/stores/settings'
-import { loginToServer, getAuthStatus } from '@/api/lightrag'
+import { loginToServer, getAuthStatus, listKnowledgeBases } from '@/api/lightrag'
+import { canAutoGuestLogin } from '@/lib/utils'
 import { toast } from 'sonner'
 import { useTranslation } from 'react-i18next'
 import { Card, CardContent, CardHeader } from '@/components/ui/Card'
@@ -14,10 +15,15 @@ import AppSettings from '@/components/AppSettings'
 const LoginPage = () => {
   const navigate = useNavigate()
   const { login, isAuthenticated } = useAuthStore()
+  const storedApiKey = useSettingsStore.use.apiKey()
   const { t } = useTranslation()
   const [loading, setLoading] = useState(false)
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
+  const [apiKey, setApiKey] = useState(storedApiKey || '')
+  // API-key-only deployments have no accounts to log into: the guest token
+  // the server hands out must be paired with the key the user enters here.
+  const [needsApiKey, setNeedsApiKey] = useState(false)
   const [checkingAuth, setCheckingAuth] = useState(true)
   const authCheckRef = useRef(false); // Prevent duplicate calls in Vite dev mode
 
@@ -50,7 +56,7 @@ const LoginPage = () => {
           sessionStorage.setItem('VERSION_CHECKED_FROM_LOGIN', 'true');
         }
 
-        if (!status.auth_configured && status.access_token) {
+        if (canAutoGuestLogin(status)) {
           // If auth is not configured, use the guest token and redirect
           login(status.access_token, true, status.core_version, status.api_version, status.webui_title || null, status.webui_description || null)
           if (status.message) {
@@ -58,6 +64,12 @@ const LoginPage = () => {
           }
           navigate('/')
           return
+        }
+
+        // An API key is required on top of the guest token: show a key form
+        // instead of signing in as a guest that every request will reject.
+        if (!status.auth_configured && status.api_key_required) {
+          setNeedsApiKey(true)
         }
 
         // Only set checkingAuth to false if we need to show the login page
@@ -86,6 +98,51 @@ const LoginPage = () => {
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault()
+    if (needsApiKey) {
+      // No accounts exist: take the guest token and pair it with the key.
+      if (!apiKey.trim()) {
+        toast.error(t('apiKeyAlert.description'))
+        return
+      }
+      const previousKey = useSettingsStore.getState().apiKey
+      try {
+        setLoading(true)
+        useSettingsStore.getState().setApiKey(apiKey.trim())
+        // A guest token left over from an earlier session would ride along on
+        // the probe below; the backend validates the token first, so a stale
+        // one answers 401 and the key never gets checked. The probe needs a
+        // clean slate, and the fresh guest token is fetched afterwards.
+        localStorage.removeItem('LIGHTRAG-API-TOKEN')
+        // /health is on the auth whitelist, so it answers 200 for any key and
+        // cannot prove anything. /knowledge_bases is protected: a wrong key is
+        // a 403 there, which is the cheapest honest probe available.
+        await listKnowledgeBases()
+        const status = await getAuthStatus()
+        const token = status.access_token
+        if (!token) {
+          throw new Error('No guest token returned')
+        }
+        login(token, true, status.core_version, status.api_version,
+          status.webui_title || null, status.webui_description || null)
+        // A refused probe while the user was typing left an "API Key required"
+        // message in the shared store; clear it, or App opens the key dialog
+        // again the moment it mounts.
+        useBackendState.getState().clear()
+        sessionStorage.setItem('VERSION_CHECKED_FROM_LOGIN', 'true')
+        toast.success(t('login.successMessage'))
+        navigate('/')
+      } catch (error) {
+        console.error('API key login failed:', error)
+        // Restore the previous key: a typo must not also erase a working one.
+        useSettingsStore.getState().setApiKey(previousKey)
+        setApiKey(previousKey || '')
+        toast.error(t('apiKeyAlert.invalid'))
+      } finally {
+        setLoading(false)
+      }
+      return
+    }
+
     if (!username || !password) {
       toast.error(t('login.errorEmptyFields'))
       return
@@ -145,7 +202,10 @@ const LoginPage = () => {
   }
 
   return (
-    <div className="flex h-screen w-screen items-center justify-center bg-gradient-to-br from-emerald-50 to-teal-100 dark:from-gray-900 dark:to-gray-800">
+    // w-full, not w-screen: w-screen is always the viewport width, so on a phone
+    // it overflows whatever contains the page and pushes the card sideways.
+    // min-h-screen keeps the full-height gradient without pinning the width.
+    <div className="flex min-h-screen w-full items-center justify-center bg-gradient-to-br from-emerald-50 to-teal-100 dark:from-gray-900 dark:to-gray-800">
       <div className="absolute top-4 right-4 flex items-center gap-2">
         <AppSettings className="bg-white/30 dark:bg-gray-800/30 backdrop-blur-sm rounded-md" />
       </div>
@@ -156,45 +216,68 @@ const LoginPage = () => {
             <div className="text-center space-y-2">
               <h1 className="text-3xl font-bold tracking-tight">MeshRAG</h1>
               <p className="text-muted-foreground text-sm">
-                {t('login.description')}
+                {needsApiKey
+                  ? t('apiKeyAlert.description')
+                  : t('login.description')}
               </p>
             </div>
           </div>
         </CardHeader>
         <CardContent className="px-8 pb-8">
           <form onSubmit={handleSubmit} className="space-y-6">
-            <div className="flex items-center gap-4">
-              <label htmlFor="username-input" className="text-sm font-medium w-16 shrink-0">
-                {t('login.username')}
-              </label>
-              <Input
-                id="username-input"
-                placeholder={t('login.usernamePlaceholder')}
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                required
-                className="h-11 flex-1"
-              />
-            </div>
-            <div className="flex items-center gap-4">
-              <label htmlFor="password-input" className="text-sm font-medium w-16 shrink-0">
-                {t('login.password')}
-              </label>
-              <Input
-                id="password-input"
-                type="password"
-                placeholder={t('login.passwordPlaceholder')}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                required
-                className="h-11 flex-1"
-              />
-            </div>
+            {needsApiKey ? (
+              <div className="space-y-2">
+                <label htmlFor="api-key-input" className="text-sm font-medium">
+                  {t('apiKeyAlert.label')}
+                </label>
+                <Input
+                  id="api-key-input"
+                  type="password"
+                  placeholder={t('apiKeyAlert.placeholder')}
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  autoComplete="off"
+                  className="h-11"
+                />
+              </div>
+            ) : (
+              <>
+                <div className="flex items-center gap-4">
+                  <label htmlFor="username-input" className="text-sm font-medium w-16 shrink-0">
+                    {t('login.username')}
+                  </label>
+                  <Input
+                    id="username-input"
+                    placeholder={t('login.usernamePlaceholder')}
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    required
+                    className="h-11 flex-1"
+                  />
+                </div>
+                <div className="flex items-center gap-4">
+                  <label htmlFor="password-input" className="text-sm font-medium w-16 shrink-0">
+                    {t('login.password')}
+                  </label>
+                  <Input
+                    id="password-input"
+                    type="password"
+                    placeholder={t('login.passwordPlaceholder')}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    required
+                    className="h-11 flex-1"
+                  />
+                </div>
+              </>
+            )}
             <Button
               type="submit"
               className="w-full h-11 text-base font-medium mt-2"
               disabled={loading}
             >
+              {/* Both forms sign in; the key is the credential, not a setting
+                  to save, so the label matches the account form. */}
               {loading ? t('login.loggingIn') : t('login.loginButton')}
             </Button>
           </form>

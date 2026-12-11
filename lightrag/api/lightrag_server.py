@@ -3,6 +3,7 @@ LightRAG FastAPI Server
 """
 
 from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.openapi.docs import (
@@ -67,6 +68,8 @@ from lightrag.kg.shared_storage import (
 )
 from fastapi.security import OAuth2PasswordRequestForm
 from lightrag.api.auth import auth_handler
+from lightrag.api.login_rate_limit import LoginRateLimiter
+from lightrag.api.passwords import hash_password, verify_password  # noqa: F401
 
 # use the .env that is inside the current folder
 # allows to use different .env file for each lightrag instance
@@ -435,6 +438,13 @@ def create_app(args):
 
     app = FastAPI(**app_kwargs)
 
+    # Brute-force protection for /login (CWE-307). One limiter per app: state is
+    # in-process and only needs to outlive an attack, not a deployment.
+    login_rate_limiter = LoginRateLimiter(
+        max_attempts=getattr(args, "login_max_failed_attempts", 5),
+        window_seconds=float(getattr(args, "login_lockout_window_seconds", 300)),
+    )
+
     # Add custom validation error handler for /query/data endpoint
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(
@@ -461,8 +471,16 @@ def create_app(args):
                 },
             )
         else:
-            # For other endpoints, return the default FastAPI validation error
-            return JSONResponse(status_code=422, content={"detail": exc.errors()})
+            # For other endpoints, return the default FastAPI validation error.
+            # `jsonable_encoder` is not optional here: a rejection raised as a
+            # ValueError inside a validator (the RAG query minimum, the non-empty
+            # check) carries the exception object itself in `ctx.error`, which
+            # json.dumps cannot serialize — without the encoder this handler
+            # raises and the client gets a 500 in place of the 422 the refusal
+            # actually is.
+            return JSONResponse(
+                status_code=422, content={"detail": jsonable_encoder(exc.errors())}
+            )
 
     def get_cors_origins():
         """Get allowed origins from global_args
@@ -473,11 +491,16 @@ def create_app(args):
             return ["*"]
         return [origin.strip() for origin in origins_str.split(",")]
 
-    # Add CORS middleware
+    # Add CORS middleware.
+    # A wildcard origin with credentials is both invalid per the CORS spec and
+    # unsafe: browsers reject it, and any server that honoured it would let any
+    # site read authenticated responses. Fall back to credentials only when the
+    # operator named explicit origins.
+    allowed_origins = get_cors_origins()
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=get_cors_origins(),
-        allow_credentials=True,
+        allow_origins=allowed_origins,
+        allow_credentials="*" not in allowed_origins,
         allow_methods=["*"],
         allow_headers=["*"],
         expose_headers=[
@@ -533,18 +556,29 @@ def create_app(args):
             if history_messages is None:
                 history_messages = []
 
+            # A per-role override may name its own model/host/key/timeout. Those
+            # arrive in kwargs and must WIN over the server-wide defaults below,
+            # otherwise a role configured to use a different model would silently
+            # keep querying the base one.
+            model = kwargs.pop("model", None) or args.llm_model
+            base_url = kwargs.pop("base_url", None) or args.llm_binding_host
+            api_key = kwargs.pop("api_key", None) or args.llm_binding_api_key
+            role_timeout = kwargs.pop("timeout", None)
+
             # Use pre-processed configuration to avoid repeated parsing
-            kwargs["timeout"] = llm_timeout
+            kwargs["timeout"] = (
+                role_timeout if role_timeout is not None else llm_timeout
+            )
             if config_cache.openai_llm_options:
                 kwargs.update(config_cache.openai_llm_options)
 
             return await openai_complete_if_cache(
-                args.llm_model,
+                model,
                 prompt,
                 system_prompt=system_prompt,
                 history_messages=history_messages,
-                base_url=args.llm_binding_host,
-                api_key=args.llm_binding_api_key,
+                base_url=base_url,
+                api_key=api_key,
                 **kwargs,
             )
 
@@ -1132,6 +1166,85 @@ def create_app(args):
     # Initialize RAGManager
     try:
 
+        def build_role_llm_configs():
+            """Translate ``{ROLE}_LLM_*`` settings into RoleLLMConfig objects.
+
+            A role only gets an entry when the operator configured something for
+            it; otherwise it inherits the base function and the conservative
+            per-role concurrency of 1. This keeps the default behaviour
+            unchanged while allowing e.g. EXTRACT_LLM_MODEL to run extraction on
+            a cheaper model than queries.
+            """
+            from lightrag.llm_roles import RoleLLMConfig
+
+            role_cfgs = {}
+            for role, settings in (args.role_llm_configs or {}).items():
+                if not settings:
+                    continue
+                binding = settings.get("binding") or args.llm_binding
+                func = create_llm_model_func(binding)
+                kwargs = dict(settings)
+                model = kwargs.pop("model", None)
+                kwargs.pop("binding", None)
+                host = kwargs.pop("host", None)
+                api_key = kwargs.pop("api_key", None)
+                max_async = kwargs.pop("max_async", None)
+                timeout = kwargs.pop("timeout", None)
+
+                # Bind the override into a function whose signature the
+                # provider wrapper actually accepts.
+                #
+                # The bundled ``*_complete`` wrappers disagree on how a model
+                # and an endpoint reach them: openai/azure/gemini/aws take
+                # them as ARGUMENTS, while ollama and lollms read the model
+                # from ``hashing_kv.global_config["llm_model_name"]`` and
+                # their first positional parameter is ``prompt``. Passing
+                # ``model=...`` to those raised "got multiple values for
+                # argument 'model'" (or rejected ``base_url`` as an unknown
+                # keyword), so ANY per-role model override crashed every call
+                # for the role -- documents landed FAILED, queries failed.
+                if binding in ("ollama", "lollms"):
+                    # The model name is read from global config at call time,
+                    # so it cannot travel through kwargs; it is applied by
+                    # ``_wrap_llm_role_func`` from ``RoleLLMConfig`` instead.
+                    # ``host`` is the transport kwarg these wrappers accept.
+                    if host:
+                        kwargs["host"] = host
+                    if api_key:
+                        kwargs["api_key"] = api_key
+                    role_cfgs[role] = RoleLLMConfig(
+                        func=func,
+                        kwargs=kwargs or None,
+                        max_async=max_async,
+                        timeout=timeout,
+                        model_name=model,
+                        metadata={"binding": binding},
+                    )
+                    continue
+
+                if host:
+                    kwargs["base_url"] = host
+                if api_key:
+                    kwargs["api_key"] = api_key
+                if model:
+                    kwargs["model"] = model
+
+                role_cfgs[role] = RoleLLMConfig(
+                    func=func,
+                    kwargs=kwargs or None,
+                    max_async=max_async,
+                    timeout=timeout,
+                    model_name=model,
+                    metadata={"binding": binding},
+                )
+            return role_cfgs or None
+
+        role_llm_configs = build_role_llm_configs()
+        if role_llm_configs:
+            logger.info(
+                "Per-role LLM overrides active: " + ", ".join(sorted(role_llm_configs))
+            )
+
         def create_rag(workspace: str) -> LightRAG:
             return LightRAG(
                 working_dir=args.working_dir,
@@ -1139,6 +1252,7 @@ def create_app(args):
                 llm_model_func=create_llm_model_func(args.llm_binding),
                 llm_model_name=args.llm_model,
                 llm_model_max_async=args.max_async,
+                role_llm_configs=role_llm_configs,
                 summary_max_tokens=args.summary_max_tokens,
                 summary_context_size=args.summary_context_size,
                 chunk_token_size=int(args.chunk_size),
@@ -1231,7 +1345,11 @@ def create_app(args):
     class KBRequest(BaseModel):
         kb_id: str
 
-    @app.get("/knowledge_bases", tags=["Knowledge Base Management"])
+    @app.get(
+        "/knowledge_bases",
+        tags=["Knowledge Base Management"],
+        dependencies=[Depends(combined_auth)],
+    )
     async def list_knowledge_bases():
         return {
             "status": "success",
@@ -1239,7 +1357,11 @@ def create_app(args):
             "default_kb": rag_manager.default_kb,
         }
 
-    @app.get("/knowledge_bases/stats", tags=["Knowledge Base Management"])
+    @app.get(
+        "/knowledge_bases/stats",
+        tags=["Knowledge Base Management"],
+        dependencies=[Depends(combined_auth)],
+    )
     async def knowledge_base_stats():
         return {
             "status": "success",
@@ -1247,12 +1369,25 @@ def create_app(args):
             "knowledge_bases": await rag_manager.list_kb_stats(),
         }
 
-    @app.post("/knowledge_bases", tags=["Knowledge Base Management"])
+    @app.post(
+        "/knowledge_bases",
+        tags=["Knowledge Base Management"],
+        dependencies=[Depends(combined_auth)],
+    )
     async def create_knowledge_base(req: KBRequest):
-        await rag_manager.get_rag(req.kb_id)
+        # An invalid id must be a 4xx, not a 500: get_rag raises ValueError for
+        # a name that is not a single path component.
+        try:
+            await rag_manager.get_rag(req.kb_id)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         return {"status": "success", "kb_id": req.kb_id}
 
-    @app.delete("/knowledge_bases/{kb_id}", tags=["Knowledge Base Management"])
+    @app.delete(
+        "/knowledge_bases/{kb_id}",
+        tags=["Knowledge Base Management"],
+        dependencies=[Depends(combined_auth)],
+    )
     async def delete_knowledge_base(kb_id: str):
         # The status code must travel inside the response, a `(body, code)` tuple is
         # serialized as a two element JSON array by FastAPI.
@@ -1273,6 +1408,27 @@ def create_app(args):
                         "kb_id": kb_id,
                         "message": result["message"],
                         "storage_results": result["storage_results"],
+                    },
+                )
+            elif result["status"] == "busy":
+                # Ingestion is writing into the namespace this would drop.
+                # Nothing was deleted, so retrying later is the right advice.
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "status": "busy",
+                        "kb_id": kb_id,
+                        "message": result["message"],
+                    },
+                    headers={"Retry-After": "30"},
+                )
+            elif result["status"] == "not_found":
+                return JSONResponse(
+                    status_code=404,
+                    content={
+                        "status": "not_found",
+                        "kb_id": kb_id,
+                        "message": result["message"],
                     },
                 )
             else:
@@ -1339,6 +1495,12 @@ def create_app(args):
     async def get_auth_status():
         """Get authentication status and guest token if auth is not configured"""
 
+        # The API key is a second, independent protection mode. Reporting only
+        # `auth_configured` made the WebUI treat an API-key-only deployment as
+        # unprotected: it signed in as a guest, every request came back 403,
+        # and nothing told the user a key was what was missing.
+        api_key_required = bool(api_key)
+
         if not auth_handler.accounts:
             # Authentication not configured, return guest token
             guest_token = auth_handler.create_token(
@@ -1349,6 +1511,7 @@ def create_app(args):
                 "access_token": guest_token,
                 "token_type": "bearer",
                 "auth_mode": "disabled",
+                "api_key_required": api_key_required,
                 "message": "Authentication is disabled. Using guest access.",
                 "core_version": core_version,
                 "api_version": api_version_display,
@@ -1359,6 +1522,7 @@ def create_app(args):
         return {
             "auth_configured": True,
             "auth_mode": "enabled",
+            "api_key_required": api_key_required,
             "core_version": core_version,
             "api_version": api_version_display,
             "webui_title": webui_title,
@@ -1366,7 +1530,7 @@ def create_app(args):
         }
 
     @app.post("/login")
-    async def login(form_data: OAuth2PasswordRequestForm = Depends()):
+    async def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends()):
         if not auth_handler.accounts:
             # Authentication not configured, return guest token
             guest_token = auth_handler.create_token(
@@ -1383,8 +1547,31 @@ def create_app(args):
                 "webui_description": webui_description,
             }
         username = form_data.username
-        if auth_handler.accounts.get(username) != form_data.password:
-            raise HTTPException(status_code=401, detail="Incorrect credentials")
+
+        # Brute-force protection, keyed by client IP + username so one attacker
+        # cannot lock out unrelated accounts behind a shared proxy address.
+        # X-Forwarded-For is deliberately not trusted.
+        client_host = request.client.host if request.client else "unknown"
+        rate_key = f"{client_host}:{username}"
+        wait = login_rate_limiter.retry_after(rate_key)
+        if wait is not None:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed login attempts. Try again later.",
+                headers={"Retry-After": str(max(1, int(wait + 0.999)))},
+            )
+
+        # Reserve before verification so concurrent requests cannot all pass the
+        # window check while password hashing is in flight.
+        login_rate_limiter.reserve_attempt(rate_key)
+        try:
+            stored = auth_handler.accounts.get(username)
+            if stored is None or not verify_password(form_data.password, stored):
+                login_rate_limiter.commit_failure(rate_key)
+                raise HTTPException(status_code=401, detail="Incorrect credentials")
+            login_rate_limiter.reset(rate_key)
+        finally:
+            login_rate_limiter.release(rate_key)
 
         # Regular user login
         user_token = auth_handler.create_token(

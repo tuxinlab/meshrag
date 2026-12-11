@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import time
-import asyncio
-from typing import Any, cast
+from typing import Any
 
 from .base import DeletionResult
 from .kg.shared_storage import get_storage_keyed_lock
 from .constants import GRAPH_FIELD_SEP
-from .utils import compute_mdhash_id, logger
-from .base import StorageNameSpace
+from .utils import compute_mdhash_id, flush_storages_or_raise, logger
 
 
 def _require_non_empty_description(
@@ -17,6 +15,28 @@ def _require_non_empty_description(
     if description is None or not str(description).strip():
         raise ValueError(
             f"{object_type.capitalize()} description cannot be empty for {operation} operation"
+        )
+
+
+def _reject_self_loop_relation(
+    source_entity: Any, target_entity: Any, *, operation: str
+) -> None:
+    """Refuse a relation whose two endpoints are the same entity.
+
+    A graph must not contain a self-loop: it carries no connectivity for
+    graph retrieval, and ``node_degree`` is not defined on one. The ingestion
+    parsers already drop ``source == target`` records and the entity merge
+    skips any pair that would collapse into one; manual creation is the
+    ingress this guard covers.
+
+    It has to run before the keyed lock, not only so that a refusal writes
+    nothing: the lock is taken on ``[source, target]``, and equal endpoints
+    used to deadlock the request while it held the admin write gate.
+    """
+    if source_entity == target_entity:
+        raise ValueError(
+            f"Cannot {operation} a self-loop relation on '{source_entity}': "
+            "source and target must be different entities"
         )
 
 
@@ -53,14 +73,12 @@ async def _persist_graph_updates(
     if relation_chunks_storage is not None:
         storages.append(relation_chunks_storage)
 
-    # Persist all storage instances in parallel
-    if storages:
-        await asyncio.gather(
-            *[
-                cast(StorageNameSpace, storage_inst).index_done_callback()
-                for storage_inst in storages  # type: ignore
-            ]
-        )
+    # Persist all storage instances in parallel. Raises when one of them did
+    # not make its commit durable: NetworkXStorage answers False when it
+    # declined (a peer published first, or a recovery reload is owed) or
+    # when the write failed, and answering ``success`` for a mutation that is
+    # not in the file is how an edit "sticks" until the next restart.
+    await flush_storages_or_raise(storages)
 
 
 async def adelete_by_entity(
@@ -1061,6 +1079,7 @@ async def acreate_relation(
     _require_non_empty_description(
         relation_data.get("description"), operation="create", object_type="relation"
     )
+    _reject_self_loop_relation(source_entity, target_entity, operation="create")
 
     # Use keyed lock for relation to ensure atomic graph and vector db operations
     workspace = relationships_vdb.global_config.get("workspace", "")

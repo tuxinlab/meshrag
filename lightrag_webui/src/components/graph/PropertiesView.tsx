@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useGraphStore, RawNodeType, RawEdgeType } from '@/stores/graph'
 import Text from '@/components/ui/Text'
 import Button from '@/components/ui/Button'
@@ -31,11 +31,11 @@ const PropertiesView = () => {
   const focusedEdge = useGraphStore.use.focusedEdge()
   const graphDataVersion = useGraphStore.use.graphDataVersion()
 
-  const [currentElement, setCurrentElement] = useState<NodeType | EdgeType | null>(null)
-  const [currentType, setCurrentType] = useState<'node' | 'edge' | null>(null)
-
-  // This effect will run when selection changes or when graph data is updated
-  useEffect(() => {
+  // Derive the displayed element from the current selection. This is a pure
+  // function of the selection and the graph data, so it belongs in useMemo: an
+  // effect stored it in state and re-rendered afterwards, showing one frame of
+  // the previous selection and costing an extra render on every click.
+  const { currentElement, currentType } = useMemo(() => {
     let type: 'node' | 'edge' | null = null
     let element: RawNodeType | RawEdgeType | null = null
     if (focusedNode) {
@@ -52,25 +52,26 @@ const PropertiesView = () => {
       element = getEdge(selectedEdge, true)
     }
 
-    if (element) {
-      if (type == 'node') {
-        setCurrentElement(refineNodeProperties(element as any))
-      } else {
-        setCurrentElement(refineEdgeProperties(element as any))
-      }
-      setCurrentType(type)
-    } else {
-      setCurrentElement(null)
-      setCurrentType(null)
+    if (!element) {
+      return { currentElement: null, currentType: null }
     }
+    return {
+      currentElement:
+        type === 'node'
+          ? refineNodeProperties(element as any)
+          : refineEdgeProperties(element as any),
+      currentType: type
+    }
+    // graphDataVersion is not read inside the body, but it must invalidate this
+    // memo: getNode/getEdge return live store objects, so a data refresh without
+    // a selection change would otherwise keep serving the cached (stale) node.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     focusedNode,
     selectedNode,
     focusedEdge,
     selectedEdge,
-    graphDataVersion, // Add dependency on graphDataVersion to refresh when data changes
-    setCurrentElement,
-    setCurrentType,
+    graphDataVersion,
     getNode,
     getEdge
   ])

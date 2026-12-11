@@ -1,2 +1,6 @@
 lightrag/api/webui/** binary
 lightrag/api/webui/** linguist-generated
+# Keep the requirements files byte-stable: requirements-txt-fixer rewrites
+# line endings on Windows, which makes every run report a spurious change
+# that the Linux CI never sees.
+requirements*.txt text eol=lf

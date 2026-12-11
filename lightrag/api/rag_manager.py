@@ -11,6 +11,8 @@ from lightrag.utils import logger
 from lightrag.utils import (
     truncate_list_by_token_size,
     process_chunks_unified,
+    reject_reasoning_only_answer,
+    strip_inline_reasoning,
 )
 from lightrag.prompt import PROMPTS
 from lightrag.constants import (
@@ -32,8 +34,53 @@ class UnknownKnowledgeBaseError(ValueError):
     """
 
 
+class KnowledgeBaseDeletedDuringOperation(RuntimeError):
+    """The knowledge base was dropped while a query was running.
+
+    Deleting a base tears down its shared namespaces; an in-flight query that
+    is still writing (the LLM response cache, for one) then fails with an
+    internal ValueError. That is a conflict with a concurrent request, not a
+    server fault, so the API layer answers 409 instead of 500.
+    """
+
+
+def _namespace_vanished(exc: BaseException) -> bool:
+    """Whether ``exc`` means the KB's shared namespaces were torn down mid-call."""
+    text = str(exc)
+    return (
+        "not found in update flags" in text
+        or "Shared dictionaries not initialized" in text
+    )
+
+
 class RAGManager:
     """Manages multiple LightRAG instances, each representing a distinct knowledge base."""
+
+    @staticmethod
+    def _query_llm_func(rag, param):
+        """The LLM callable to answer with.
+
+        Precedence: an explicit per-query override, then the instance's ``query``
+        role, then the base function. Going through the role matters because a
+        deployment may point queries at a stronger model than extraction; calling
+        ``rag.llm_model_func`` directly would silently bypass that and use the
+        base model instead.
+
+        The role lookup is deliberately strict about types. A permissive
+        ``getattr`` here would accept any truthy stand-in (a mock, a partial
+        instance) and hand back something that is not a working callable.
+        """
+        if getattr(param, "model_func", None):
+            return param.model_func
+
+        states = getattr(rag, "_role_llm_states", None)
+        if isinstance(states, dict):
+            query_state = states.get("query")
+            wrapped = getattr(query_state, "wrapped", None)
+            if callable(wrapped):
+                return wrapped
+
+        return rag.llm_model_func
 
     def __init__(
         self,
@@ -123,11 +170,49 @@ class RAGManager:
             return
 
     def _evict_one_unlocked(self) -> Optional[Tuple[str, LightRAG]]:
-        """Pop least-recently used instance. Caller must hold _lock."""
+        """Pop least-recently used instance. Caller must hold _lock.
+
+        An instance with ingestion running is skipped: finalizing its storages
+        empties the shared dict the pipeline is still writing into, and that
+        namespace's data would be lost. If every cached instance is busy the
+        cache overshoots ``max_instances`` for now; the next eviction picks
+        one up once it is idle.
+        """
         if not self._instances:
             return None
-        kb_id, rag = self._instances.popitem(last=False)
-        return kb_id, rag
+        for kb_id in list(self._instances):
+            rag = self._instances[kb_id]
+            if self._pipeline_busy(kb_id, rag):
+                logger.info(
+                    f"Not evicting knowledge base '{kb_id}': ingestion is running"
+                )
+                continue
+            self._instances.move_to_end(kb_id, last=True)
+            self._instances.pop(kb_id)
+            return kb_id, rag
+        return None
+
+    @staticmethod
+    def _pipeline_busy(kb_id: str, rag: LightRAG) -> bool:
+        """Whether ingestion is running for ``kb_id``.
+
+        Read straight out of the process-wide shared dict rather than through
+        ``get_namespace_data`` (async, and the caller holds the manager lock).
+        Best effort by design: a rig without shared storage has no pipeline
+        running, and a missing status means the same.
+        """
+        try:
+            from lightrag.kg.shared_storage import _shared_dicts, get_final_namespace
+
+            if _shared_dicts is None:
+                return False
+            data = _shared_dicts.get(
+                get_final_namespace("pipeline_status", rag.workspace or "")
+            )
+            return bool(data and data.get("busy"))
+        except Exception:
+            logger.debug(f"Could not read pipeline status for '{kb_id}'", exc_info=True)
+            return False
 
     def has_knowledge_base(self, kb_id: str) -> bool:
         """Whether the knowledge base is known (registered or loaded in memory).
@@ -162,6 +247,14 @@ class RAGManager:
         """
         if not kb_id:
             raise ValueError("kb_id cannot be empty")
+
+        # A kb_id becomes a directory component under working_dir, and deleting
+        # the knowledge base rmtree's that directory. Reject anything that is
+        # not a single path component here, at the one entry point every API
+        # route funnels through, so a crafted id cannot reach the filesystem.
+        from lightrag.utils import validate_workspace
+
+        validate_workspace(kb_id)
 
         # Fast path
         if kb_id in self._instances:
@@ -340,10 +433,30 @@ class RAGManager:
         if not kb_id:
             raise ValueError("kb_id cannot be empty")
 
+        # Deletion drops storages and rmtree's ``working_dir/<kb_id>``, so the
+        # same single-component rule must hold here even though this path does
+        # not create an instance through get_rag().
+        from lightrag.utils import validate_workspace
+
+        validate_workspace(kb_id)
+
         async with self._lock:
             logger.info(
                 f"Deleting knowledge base: {kb_id}, drop_storage={drop_storage}"
             )
+
+            # A typo must not be reported as a successful deletion. Without
+            # this check the code below builds a throwaway instance, drops the
+            # storages of a directory that never existed and answers "deleted
+            # successfully", so the caller never learns nothing was there.
+            if not self.has_knowledge_base(kb_id):
+                return {
+                    "kb_id": kb_id,
+                    "status": "not_found",
+                    "message": f"Knowledge base '{kb_id}' does not exist",
+                    "storage_results": None,
+                    "workspace_dir": None,
+                }
 
             # Result object to track deletion process
             result = {
@@ -353,6 +466,18 @@ class RAGManager:
                 "storage_results": None,
                 "workspace_dir": None,
             }
+
+            # Ingesting right now: its pipeline writes into the very namespace
+            # this would drop, and finalizing the instance empties the dict
+            # under the live pipeline. Refused rather than executed under it.
+            loaded = self._instances.get(kb_id)
+            if loaded is not None and self._pipeline_busy(kb_id, loaded):
+                result["status"] = "busy"
+                result["message"] = (
+                    f"Knowledge base '{kb_id}' is processing documents; wait for "
+                    "the pipeline to finish before deleting it"
+                )
+                return result
 
             # ── 决定使用哪个 RAG 实例 ──
             # KB 在内存则直接复用；否则（服务重启 / LRU 淘汰后）创建临时实例，
@@ -693,9 +818,7 @@ class RAGManager:
             first_rag = await self.get_rag(kb_ids[0])
         else:
             first_rag = await self.get_rag(self.default_kb)
-        use_model_func = (
-            param.model_func if param.model_func else first_rag.llm_model_func
-        )
+        use_model_func = self._query_llm_func(first_rag, param)
 
         response = await use_model_func(
             query,
@@ -704,6 +827,12 @@ class RAGManager:
             enable_cot=True,
             stream=param.stream,
         )
+        # A reasoning trace with no answer is a failed generation, not an
+        # answer to return to the client.
+        reject_reasoning_only_answer(response)
+        # A trace inline in the content is stripped too; it is the model
+        # thinking out loud in the answer the user reads.
+        response = strip_inline_reasoning(response)
 
         # 构建 external_answers 数据 + 合并引用
         ext_answers = [
@@ -771,7 +900,7 @@ class RAGManager:
             first_rag = await self.get_rag(kb_ids[0])
         else:
             first_rag = await self.get_rag(self.default_kb)
-        use_llm_func = param.model_func or first_rag.llm_model_func
+        use_llm_func = self._query_llm_func(first_rag, param)
         # _priority=8：与单 KB bypass 路径 (lightrag.py) 保持一致，确保高优先级
         use_llm_func = partial(use_llm_func, _priority=8)
 
@@ -782,6 +911,12 @@ class RAGManager:
             enable_cot=True,
             stream=param.stream,
         )
+        # A reasoning trace with no answer is a failed generation, not an
+        # answer to return to the client.
+        reject_reasoning_only_answer(response)
+        # A trace inline in the content is stripped too; it is the model
+        # thinking out loud in the answer the user reads.
+        response = strip_inline_reasoning(response)
 
         if param.stream:
             return {
@@ -884,7 +1019,14 @@ class RAGManager:
 
         # 如果只有一个数据源且无外部 KB 且无 RAG 型外部 KB，走快速路径
         if len(kb_results) == 1 and not has_external and not rag_kbs:
-            return local_results_raw[0]
+            single = local_results_raw[0]
+            if unknown_kb_ids and isinstance(single, dict):
+                # The single-source fast path returns the KB payload verbatim;
+                # annotate it so a skipped base is not silently invisible.
+                metadata = single.setdefault("metadata", {})
+                if isinstance(metadata, dict):
+                    metadata["unknown_kb_ids"] = unknown_kb_ids
+            return single
 
         merged_data = self._merge_kb_results(kb_results)
 
@@ -971,6 +1113,8 @@ class RAGManager:
                 "final_chunks_count": len(merged_data.get("chunks", [])),
             },
         }
+        if unknown_kb_ids:
+            metadata["unknown_kb_ids"] = unknown_kb_ids
 
         # 获取 RAG 型外部 KB 答案并追加到 data
         rag_errors: list[str] = []
@@ -1035,7 +1179,9 @@ class RAGManager:
         注意：此返回格式与路由层（query_routes.py）约定一致，修改时需确保兼容。
         """
         # Drop unknown ids instead of lazily recreating deleted workspaces when a
-        # client queries with a stale knowledge-base id.
+        # client queries with a stale knowledge-base id. The dropped ids travel
+        # back in ``metadata`` so a caller can tell a base it asked for was not
+        # consulted instead of reading the answer as if it had been.
         unknown_kb_ids = [kb for kb in kb_ids if not self.has_knowledge_base(kb)]
         if unknown_kb_ids:
             logger.warning(
@@ -1084,7 +1230,26 @@ class RAGManager:
                 if isinstance(result, dict) and result.get("status") == "failure":
                     llm_content = result.get("llm_response", {}).get("content")
                     if not llm_content:
-                        raise Exception(result.get("message", "Query failed"))
+                        # Never raise a bare "Query failed": the reason the
+                        # underlying query failed is what the caller needs.
+                        message = (result.get("message") or "").strip()
+                        error_type = (result.get("metadata") or {}).get("error_type")
+                        if error_type == "ValueError" or _namespace_vanished(
+                            Exception(message)
+                        ):
+                            # The base was dropped while this query ran; that is
+                            # a conflict, not a server fault.
+                            raise KnowledgeBaseDeletedDuringOperation(
+                                f"Knowledge base '{kb_ids[0]}' was deleted while the "
+                                "query was running"
+                            )
+                        raise Exception(message or "Query failed without a reason")
+                if unknown_kb_ids and isinstance(result, dict):
+                    # This fast path returns the single KB's payload verbatim;
+                    # annotate it so a skipped base is not silently invisible.
+                    metadata = result.setdefault("metadata", {})
+                    if isinstance(metadata, dict):
+                        metadata["unknown_kb_ids"] = unknown_kb_ids
                 return result
             # 多内部 KB 继续走下面的通用混合路径
 
@@ -1266,9 +1431,7 @@ class RAGManager:
             first_rag = await self.get_rag(kb_ids[0])
         else:
             first_rag = await self.get_rag(self.default_kb)
-        use_model_func = (
-            param.model_func if param.model_func else first_rag.llm_model_func
-        )
+        use_model_func = self._query_llm_func(first_rag, param)
 
         response = await use_model_func(
             query,
@@ -1277,6 +1440,12 @@ class RAGManager:
             enable_cot=True,
             stream=param.stream,
         )
+        # A reasoning trace with no answer is a failed generation, not an
+        # answer to return to the client.
+        reject_reasoning_only_answer(response)
+        # A trace inline in the content is stripped too; it is the model
+        # thinking out loud in the answer the user reads.
+        response = strip_inline_reasoning(response)
 
         # 透传 multi_kb_get_data() 已构建的完整 metadata
         final_metadata = (
@@ -1285,6 +1454,9 @@ class RAGManager:
             else {}
         )
         final_metadata["query_mode"] = param.mode
+        if unknown_kb_ids:
+            # A requested base that was silently skipped must be visible.
+            final_metadata["unknown_kb_ids"] = unknown_kb_ids
         if all_ext_errors:
             # 合并，避免覆盖 multi_kb_get_data 已设置的 external_kb_errors
             existing_errors = final_metadata.get("external_kb_errors", [])
@@ -1923,6 +2095,26 @@ class RAGManager:
         # Step 6: Build final context_str
         context_str = self._build_context_from_merged(merged_data, mode, _multi_kb_keys)
 
+        # Step 6b: Measure the ACTUAL rendered multi-KB context, not just the
+        # estimate above. The estimate excludes the multi-KB template's own
+        # framing and the reference list, so the merged context could still
+        # overflow the model window. Drop lowest-ranked chunks (and their now
+        # unused references) until it fits; report if nothing fits.
+        context_str, budget_failure = self._enforce_multi_kb_budget(
+            context_str=context_str,
+            merged_data=merged_data,
+            mode=mode,
+            max_total_tokens=max_total_tokens,
+            sys_prompt_tokens=sys_prompt_tokens,
+            query_tokens=query_tokens,
+            tokenizer=tokenizer,
+            multi_kb_keys=_multi_kb_keys,
+        )
+        if budget_failure is not None:
+            merged_data["status"] = "failure"
+            merged_data["message"] = budget_failure
+            return merged_data, ""
+
         # Step 7: Clean internal reference_ids to avoid leaking into API output
         for c in merged_data.get("chunks", []):
             c.pop("reference_ids", None)
@@ -1935,6 +2127,149 @@ class RAGManager:
         )
 
         return merged_data, context_str
+
+    def _enforce_multi_kb_budget(
+        self,
+        *,
+        context_str: str,
+        merged_data: Dict[str, Any],
+        mode: str,
+        max_total_tokens: int,
+        sys_prompt_tokens: int,
+        query_tokens: int,
+        tokenizer,
+        multi_kb_keys: set,
+    ) -> tuple[str, str | None]:
+        """Trim the merged context until it fits, or report that it cannot.
+
+        The single-KB path measures its rendered context the same way. Doing it
+        here separately (rather than reusing single-KB truncation) is deliberate:
+        the multi-KB templates differ, and the merged reference list is keyed by
+        (kb_id, file_path), so it has to be rebuilt from what survives.
+
+        Returns ``(context_str, failure_message)``.
+        """
+        budget = max_total_tokens - sys_prompt_tokens - query_tokens
+        if budget <= 0:
+            return (
+                context_str,
+                f"Token budget exhausted: the system prompt and query alone need "
+                f"{sys_prompt_tokens + query_tokens} tokens of a "
+                f"{max_total_tokens}-token budget.",
+            )
+
+        used = len(tokenizer.encode(context_str))
+        if used <= budget:
+            return context_str, None
+
+        logger.warning(
+            f"Multi-KB rendered context is {used} tokens against a "
+            f"{budget}-token budget; dropping lowest-ranked chunks"
+        )
+
+        chunks = list(merged_data.get("chunks", []))
+        while chunks and used > budget:
+            chunks.pop()
+            merged_data["chunks"] = chunks
+            # Rebuild references from the chunks that survived, plus the ones
+            # still cited by entities/relations, then renumber.
+            still_used = set()
+            for e in merged_data.get("entities", []):
+                if e.get("reference_id"):
+                    still_used.add(str(e["reference_id"]))
+            for r in merged_data.get("relationships", []):
+                if r.get("reference_id"):
+                    still_used.add(str(r["reference_id"]))
+            for c in chunks:
+                if c.get("reference_id"):
+                    still_used.add(str(c.get("reference_id")))
+                # A deduplicated chunk carries every reference_id it absorbed
+                # in a PLURAL field. Dropping those references while the chunk
+                # body still cites them leaves the rendered context pointing at
+                # ids that were renumbered away -- or, worse, at whatever file
+                # now owns that number.
+                for extra in c.get("reference_ids") or []:
+                    if extra:
+                        still_used.add(str(extra))
+            survivors = [
+                ref
+                for ref in merged_data.get("references", [])
+                if str(ref.get("reference_id")) in still_used
+            ]
+            renumbered = []
+            for new_id, ref in enumerate(survivors, start=1):
+                ref_copy = ref.copy()
+                ref_copy["reference_id"] = str(new_id)
+                renumbered.append(ref_copy)
+            merged_data["references"] = renumbered
+
+            # Rebuild every reference_id against the renumbered list.
+            old_to_new = {
+                str(old.get("reference_id")): str(new.get("reference_id"))
+                for old, new in zip(survivors, renumbered)
+            }
+
+            def _remap(holder: dict) -> None:
+                old = holder.get("reference_id")
+                if old is not None:
+                    holder["reference_id"] = old_to_new.get(str(old), "")
+                # The plural list needs the same treatment: it is what the
+                # rendered context actually prints for a deduplicated chunk.
+                plural = holder.get("reference_ids")
+                if plural:
+                    remapped = [
+                        old_to_new[str(rid)] for rid in plural if str(rid) in old_to_new
+                    ]
+                    holder["reference_ids"] = remapped
+                for ev in holder.get("evidence", []) or []:
+                    old_ev = ev.get("reference_id")
+                    if old_ev is not None:
+                        ev["reference_id"] = old_to_new.get(str(old_ev), "")
+
+            for holder in (
+                merged_data.get("entities", [])
+                + merged_data.get("relationships", [])
+                + chunks
+            ):
+                _remap(holder)
+
+            context_str = self._build_context_from_merged(
+                merged_data, mode, multi_kb_keys
+            )
+            used = len(tokenizer.encode(context_str))
+
+        if used > budget:
+            # Dropping every chunk was not enough: the entity and relationship
+            # sections are part of the rendered context, and for a wide
+            # multi-KB result they dominate it. They are ranked, so the same
+            # treatment applies -- keep the head of each list, which is what
+            # the retriever scored highest, until the context fits.
+            for key in ("relationships", "entities"):
+                items = list(merged_data.get(key, []))
+                while items and used > budget:
+                    items.pop()
+                    merged_data[key] = items
+                    # References are NOT pruned here. Only chunks carry a
+                    # ``reference_id`` in this pipeline (an entity's is an
+                    # empty string), so recomputing from the surviving lists
+                    # dropped every reference as soon as the chunks were gone
+                    # -- the answer text cited files the client was then told
+                    # did not exist. The reference set belongs to the chunks;
+                    # the chunk loop above already trimmed it.
+                    context_str = self._build_context_from_merged(
+                        merged_data, mode, multi_kb_keys
+                    )
+                    used = len(tokenizer.encode(context_str))
+
+        if used > budget:
+            return (
+                context_str,
+                f"Token budget exhausted even after dropping every chunk, "
+                f"entity and relationship: {used} tokens needed against a "
+                f"{budget}-token budget. Increase MAX_TOTAL_TOKENS or reduce "
+                f"the number of knowledge bases.",
+            )
+        return context_str, None
 
     def _build_fallback_context(self, merged_data: Dict[str, Any], mode: str) -> str:
         """Build a basic context string without token budget control (fallback when no tokenizer)."""

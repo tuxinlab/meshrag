@@ -64,6 +64,7 @@
     "saving": "جارٍ الحفظ...",
     "saveFailed": "فشل الحفظ",
     "delete": "حذف",
+    "actions": "الإجراءات",
     "refresh": "تحديث",
     "edit": "تعديل",
     "saveSuccess": "تم الحفظ",
@@ -468,6 +469,7 @@
       "keywordsPlaceholder": "الكلمات المفتاحية",
       "descriptionPlaceholder": "الوصف",
       "entitiesRequired": "كلا الكيانين مطلوبان",
+      "entitiesMustDiffer": "يجب أن يختلف كيان المصدر عن الكيان الهدف",
       "success": "تم إنشاء العلاقة"
     },
     "mergeEntities": {
@@ -527,7 +529,8 @@
         "relationships": "العلاقات",
         "chunks": "الأجزاء",
         "references": "المراجع"
-      }
+      },
+      "hitChunks": "الأجزاء المطابقة"
     },
     "querySettings": {
       "parametersTitle": "المعلمات",
@@ -615,17 +618,21 @@
       "groupParams": "معلمات الاسترجاع",
       "groupOutput": "الإخراج",
       "streamOn": "التدفق",
-      "streamOff": "غير متدفق"
+      "streamOff": "غير متدفق",
+      "collapse": "طي اللوحة",
+      "expand": "إظهار المعلمات"
     }
   },
   "apiSite": {
     "loading": "جارٍ تحميل وثائق واجهة برمجة التطبيقات..."
   },
   "apiKeyAlert": {
+    "label": "مفتاح API",
     "title": "مفتاح واجهة برمجة التطبيقات مطلوب",
     "description": "الرجاء إدخال مفتاح واجهة برمجة التطبيقات للوصول إلى الخدمة",
     "placeholder": "أدخل مفتاح واجهة برمجة التطبيقات",
-    "save": "حفظ"
+    "save": "حفظ",
+    "invalid": "مفتاح API غير صالح"
   },
   "pagination": {
     "showing": "عرض {{start}} إلى {{end}} من أصل {{total}} إدخالات",
