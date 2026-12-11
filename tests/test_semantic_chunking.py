@@ -63,9 +63,9 @@ class TestSemanticVectorChunking:
             body = chunk["content"]
             arch_hits = body.count("架构")
             food_hits = body.count("红烧肉")
-            assert not (arch_hits >= 3 and food_hits >= 3), (
-                "a chunk mixed two unrelated topics"
-            )
+            assert not (
+                arch_hits >= 3 and food_hits >= 3
+            ), "a chunk mixed two unrelated topics"
 
     def test_short_document_stays_in_one_chunk(self):
         chunks = _chunk("一句话。", chunk_token_size=150)
@@ -83,9 +83,9 @@ class TestSemanticVectorChunking:
         # oversized semantic chunk rather than persisting an oversized row.
         chunks = _chunk(ARCH * 20, chunk_token_size=120)
         for chunk in chunks:
-            assert chunk["tokens"] <= 120, (
-                f"chunk of {chunk['tokens']} tokens exceeds the 120 cap"
-            )
+            assert (
+                chunk["tokens"] <= 120
+            ), f"chunk of {chunk['tokens']} tokens exceeds the 120 cap"
 
     def test_content_is_preserved(self):
         source = ARCH * 4 + "\n\n" + FOOD * 4

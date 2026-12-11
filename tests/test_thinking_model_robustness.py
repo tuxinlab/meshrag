@@ -65,7 +65,11 @@ class _Script:
     def __init__(self) -> None:
         self.message: dict = {"role": "assistant", "content": ""}
         self.finish_reason: str = "stop"
-        self.usage: dict = {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
+        self.usage: dict = {
+            "prompt_tokens": 3,
+            "completion_tokens": 5,
+            "total_tokens": 8,
+        }
         self.stream_deltas: list[dict] = []
         self.requests: list[dict] = []
 
@@ -108,7 +112,13 @@ class _Handler(BaseHTTPRequestHandler):
                 "object": "chat.completion.chunk",
                 "created": 0,
                 "model": "fake",
-                "choices": [{"index": 0, "delta": {}, "finish_reason": self.script.finish_reason}],
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {},
+                        "finish_reason": self.script.finish_reason,
+                    }
+                ],
                 "usage": self.script.usage,
             }
             self.wfile.write(f"data: {json.dumps(last)}\n\n".encode())
@@ -203,7 +213,10 @@ class TestReasoningFieldDialects:
         assert _reasoning_text(obj) == "extra"
 
     def test_attribute_wins_over_extra_and_blank_is_ignored(self):
-        obj = self._Obj(reasoning_content="", model_extra={"reasoning_content": "x", "reasoning": "y"})
+        obj = self._Obj(
+            reasoning_content="",
+            model_extra={"reasoning_content": "x", "reasoning": "y"},
+        )
         assert _reasoning_text(obj) == "x"
 
     def test_absent_everywhere_is_empty(self):
@@ -212,15 +225,25 @@ class TestReasoningFieldDialects:
 
     def test_ollama_reasoning_reaches_the_real_sdk_object(self, script, fake_server):
         """End to end through the SDK: `reasoning` is not a known field."""
-        script.message = {"role": "assistant", "content": "the answer", "reasoning": "the trace"}
+        script.message = {
+            "role": "assistant",
+            "content": "the answer",
+            "reasoning": "the trace",
+        }
 
         async def run():
             return await _complete(fake_server)
 
         assert asyncio.run(run()) == "the answer"
 
-    def test_streamed_ollama_reasoning_is_wrapped_in_think_tags(self, script, fake_server):
-        script.stream_deltas = [{"reasoning": "think "}, {"reasoning": "more"}, {"content": "answer"}]
+    def test_streamed_ollama_reasoning_is_wrapped_in_think_tags(
+        self, script, fake_server
+    ):
+        script.stream_deltas = [
+            {"reasoning": "think "},
+            {"reasoning": "more"},
+            {"content": "answer"},
+        ]
 
         async def run():
             return await _stream(fake_server, enable_cot=True)
@@ -242,9 +265,15 @@ class TestReasoningFieldDialects:
 
 
 class TestEmptyContent:
-    def test_budget_consumed_by_reasoning_fails_after_one_request(self, script, fake_server):
+    def test_budget_consumed_by_reasoning_fails_after_one_request(
+        self, script, fake_server
+    ):
         """The exact shape a thinking model returns when max_tokens is too small."""
-        script.message = {"role": "assistant", "content": "", "reasoning": "thinking..."}
+        script.message = {
+            "role": "assistant",
+            "content": "",
+            "reasoning": "thinking...",
+        }
         script.finish_reason = "length"
         script.usage = {
             "prompt_tokens": 100,
@@ -266,7 +295,9 @@ class TestEmptyContent:
         assert "OPENAI_LLM_MAX_TOKENS" in message
         assert "OPENAI_LLM_REASONING_EFFORT=none" in message
 
-    def test_empty_length_without_reasoning_is_also_not_retried(self, script, fake_server):
+    def test_empty_length_without_reasoning_is_also_not_retried(
+        self, script, fake_server
+    ):
         script.message = {"role": "assistant", "content": ""}
         script.finish_reason = "length"
 
@@ -280,8 +311,14 @@ class TestEmptyContent:
         assert "budget consumed by reasoning" not in message
         assert "generation hit the token limit" in message
 
-    def test_reasoning_only_with_a_normal_finish_stays_retryable(self, script, fake_server):
-        script.message = {"role": "assistant", "content": "", "reasoning_content": "a trace"}
+    def test_reasoning_only_with_a_normal_finish_stays_retryable(
+        self, script, fake_server
+    ):
+        script.message = {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "a trace",
+        }
 
         async def run():
             with pytest.raises((InvalidResponseError, RetryError)) as exc:
@@ -306,7 +343,9 @@ class TestEmptyContent:
         assert len(script.requests) == 3
         assert "model produced no output" in message
 
-    def test_reasoning_is_never_returned_on_the_non_streaming_path(self, script, fake_server):
+    def test_reasoning_is_never_returned_on_the_non_streaming_path(
+        self, script, fake_server
+    ):
         """Defect C: <think>…</think> with nothing after it used to come back as the answer."""
         script.message = {
             "role": "assistant",
@@ -327,7 +366,10 @@ class TestEmptyContent:
 
 class TestTruncatedResponse:
     def test_partial_content_is_returned_and_flagged(self, script, fake_server):
-        script.message = {"role": "assistant", "content": '{"entities": [{"entity_name": "Tru'}
+        script.message = {
+            "role": "assistant",
+            "content": '{"entities": [{"entity_name": "Tru',
+        }
         script.finish_reason = "length"
 
         async def run():
@@ -349,7 +391,9 @@ class TestTruncatedResponse:
         assert type(asyncio.run(run())) is str
 
     def test_remove_think_tags_preserves_the_marker(self):
-        assert isinstance(remove_think_tags(TruncatedResponse("<think>x</think>")), TruncatedResponse)
+        assert isinstance(
+            remove_think_tags(TruncatedResponse("<think>x</think>")), TruncatedResponse
+        )
         assert remove_think_tags(TruncatedResponse("<think>x</think>")) == ""
         assert type(remove_think_tags("<think>x</think> tail")) is str
 
@@ -553,19 +597,32 @@ def _patch_query(monkeypatch, answer):
     monkeypatch.setattr(operate, "_build_query_context", _no_context)
     monkeypatch.setattr(operate, "_role_llm_func", lambda config, role: fake_answer)
     config = {"tokenizer": _CharTokenizer(), "addon_params": {}}
-    param = QueryParam(mode="mix", stream=False, hl_keywords=["架构"], ll_keywords=["接入层"])
+    param = QueryParam(
+        mode="mix", stream=False, hl_keywords=["架构"], ll_keywords=["接入层"]
+    )
     return operate, calls, param, config
 
 
 class TestQueryPaths:
-    def test_kg_query_rejects_a_reasoning_only_answer_and_caches_nothing(self, monkeypatch):
-        operate, calls, param, config = _patch_query(monkeypatch, "<think>thinking about it</think>")
+    def test_kg_query_rejects_a_reasoning_only_answer_and_caches_nothing(
+        self, monkeypatch
+    ):
+        operate, calls, param, config = _patch_query(
+            monkeypatch, "<think>thinking about it</think>"
+        )
         kv = _KV({"enable_llm_cache": True})
 
         async def run():
             with pytest.raises(ReasoningOnlyResponseError):
                 await operate.kg_query(
-                    "系统架构是什么", None, None, None, None, param, config, hashing_kv=kv
+                    "系统架构是什么",
+                    None,
+                    None,
+                    None,
+                    None,
+                    param,
+                    config,
+                    hashing_kv=kv,
                 )
 
         asyncio.run(run())
@@ -695,8 +752,11 @@ class TestSummaryFallback:
 
         async def run():
             return await operate._handle_entity_relation_summary(
-                "Entity", "订单服务", ["处理订单创建", "依赖用户服务鉴权"],
-                GRAPH_FIELD_SEP, self._config(calls=calls),
+                "Entity",
+                "订单服务",
+                ["处理订单创建", "依赖用户服务鉴权"],
+                GRAPH_FIELD_SEP,
+                self._config(calls=calls),
             )
 
         description, llm_used = asyncio.run(run())
@@ -714,7 +774,11 @@ class TestSummaryFallback:
 
         async def run():
             return await operate._handle_entity_relation_summary(
-                "Entity", "订单服务", descriptions, GRAPH_FIELD_SEP, self._config(context_size=60),
+                "Entity",
+                "订单服务",
+                descriptions,
+                GRAPH_FIELD_SEP,
+                self._config(context_size=60),
             )
 
         description, _ = asyncio.run(run())
@@ -736,9 +800,14 @@ class TestInlineReasoningIsStrippedFromAnswers:
     def test_paired_trace_is_removed(self):
         from lightrag.utils import strip_inline_reasoning
 
-        assert strip_inline_reasoning("intro <think>x</think>Conclusion.") == "intro Conclusion."
+        assert (
+            strip_inline_reasoning("intro <think>x</think>Conclusion.")
+            == "intro Conclusion."
+        )
         assert strip_inline_reasoning("<think>x</think>Answer.") == "Answer."
-        assert strip_inline_reasoning("<think>x</think>") == "<think>x</think>"  # left for the reject check
+        assert (
+            strip_inline_reasoning("<think>x</think>") == "<think>x</think>"
+        )  # left for the reject check
 
     def test_a_leading_orphan_close_is_treated_as_a_trace(self):
         from lightrag.utils import strip_inline_reasoning
@@ -768,7 +837,9 @@ class TestInlineReasoningIsStrippedFromAnswers:
             strip_inline_reasoning,
         )
 
-        cleaned = strip_inline_reasoning(TruncatedResponse("<think>trace</think>Answer."))
+        cleaned = strip_inline_reasoning(
+            TruncatedResponse("<think>trace</think>Answer.")
+        )
         assert cleaned == "Answer."
         assert is_truncated_response(cleaned)
 

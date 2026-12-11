@@ -42,8 +42,14 @@ async def _dummy_llm(*args, **kwargs) -> str:
     return "ok"
 
 
-def _chunking_func(tokenizer, content, split_by_character, split_by_character_only,
-                   chunk_overlap_token_size, chunk_token_size) -> list[dict]:
+def _chunking_func(
+    tokenizer,
+    content,
+    split_by_character,
+    split_by_character_only,
+    chunk_overlap_token_size,
+    chunk_token_size,
+) -> list[dict]:
     return [{"tokens": 1, "content": content, "chunk_order_index": 0}]
 
 
@@ -79,7 +85,9 @@ async def _no_entities(self, chunks, pipeline_status=None, pipeline_status_lock=
 
 # -------------------------------------------------------------- commit reporting
 @pytest.mark.asyncio
-async def test_insert_done_raises_when_a_storage_declines_the_commit(tmp_path, monkeypatch):
+async def test_insert_done_raises_when_a_storage_declines_the_commit(
+    tmp_path, monkeypatch
+):
     """A commit that returned False published nothing, so it is not a success.
 
     ``NetworkXStorage.index_done_callback`` documents that it returns False
@@ -139,7 +147,9 @@ async def test_insert_done_is_silent_when_every_storage_commits(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("commit_ok", [True, False])
-async def test_document_is_only_processed_when_its_commit_landed(tmp_path, monkeypatch, commit_ok):
+async def test_document_is_only_processed_when_its_commit_landed(
+    tmp_path, monkeypatch, commit_ok
+):
     """PROCESSED means the document's graph is on disk, not merely in memory.
 
     The status used to be written before the commit and left standing when the
@@ -204,7 +214,9 @@ async def test_entity_deletion_reports_failure_when_the_graph_commit_is_declined
         assert "declined" in result.message
 
         with pytest.raises(Exception) as exc:
-            await rag.acreate_entity("乙", {"description": "实体乙", "entity_type": "概念"})
+            await rag.acreate_entity(
+                "乙", {"description": "实体乙", "entity_type": "概念"}
+            )
         assert "declined" in str(exc.value)
     finally:
         await rag.finalize_storages()
@@ -215,8 +227,18 @@ async def test_entity_deletion_reports_failure_when_the_graph_commit_is_declined
 @pytest.mark.parametrize(
     "module_path,class_name,namespace,file_name",
     [
-        ("lightrag.kg.json_kv_impl", "JsonKVStorage", "full_docs", "kv_store_full_docs.json"),
-        ("lightrag.kg.json_doc_status_impl", "JsonDocStatusStorage", "doc_status", "kv_store_doc_status.json"),
+        (
+            "lightrag.kg.json_kv_impl",
+            "JsonKVStorage",
+            "full_docs",
+            "kv_store_full_docs.json",
+        ),
+        (
+            "lightrag.kg.json_doc_status_impl",
+            "JsonDocStatusStorage",
+            "doc_status",
+            "kv_store_doc_status.json",
+        ),
     ],
 )
 async def test_failed_load_does_not_poison_the_namespace(
@@ -249,16 +271,26 @@ async def test_failed_load_does_not_poison_the_namespace(
         raise PermissionError(13, "The file is open in another program")
 
     monkeypatch.setattr(module, "load_json", unreadable)
-    broken = storage_cls(namespace=namespace, global_config=cfg, workspace="w", embedding_func=_embedding_func(8, "test-model"))
+    broken = storage_cls(
+        namespace=namespace,
+        global_config=cfg,
+        workspace="w",
+        embedding_func=_embedding_func(8, "test-model"),
+    )
     with pytest.raises(PermissionError):
         await broken.initialize()
 
     monkeypatch.setattr(module, "load_json", real_load)
-    healthy = storage_cls(namespace=namespace, global_config=cfg, workspace="w", embedding_func=_embedding_func(8, "test-model"))
-    await healthy.initialize()
-    assert await healthy.get_by_id("keep-me") is not None, (
-        "the retried instance did not load the file"
+    healthy = storage_cls(
+        namespace=namespace,
+        global_config=cfg,
+        workspace="w",
+        embedding_func=_embedding_func(8, "test-model"),
     )
+    await healthy.initialize()
+    assert (
+        await healthy.get_by_id("keep-me") is not None
+    ), "the retried instance did not load the file"
 
     row = {"content": "new"} if namespace == "full_docs" else _doc_row()
     await healthy.upsert({"new-row": row})
@@ -476,7 +508,9 @@ async def test_startup_reaps_orphan_tmp_siblings(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_processed_is_written_only_after_the_stores_are_durable(tmp_path, monkeypatch):
+async def test_processed_is_written_only_after_the_stores_are_durable(
+    tmp_path, monkeypatch
+):
     """The status row must be the LAST thing committed, not the first.
 
     ``JsonDocStatusStorage.upsert`` flushes to disk inside the call, so the
@@ -511,15 +545,17 @@ async def test_processed_is_written_only_after_the_stores_are_durable(tmp_path, 
                     calls.append("processed_written")
             return await real_status_upsert(data)
 
-        monkeypatch.setattr(rag.chunk_entity_relation_graph, "index_done_callback", graph_commit)
+        monkeypatch.setattr(
+            rag.chunk_entity_relation_graph, "index_done_callback", graph_commit
+        )
         monkeypatch.setattr(rag.doc_status, "upsert", status_upsert)
 
         await rag.apipeline_process_enqueue_documents()
 
         assert "processed_written" in calls, calls
         assert "graph_commit" in calls, calls
-        assert calls.index("graph_commit") < calls.index("processed_written"), (
-            f"PROCESSED was written before the graph commit landed: {calls}"
-        )
+        assert calls.index("graph_commit") < calls.index(
+            "processed_written"
+        ), f"PROCESSED was written before the graph commit landed: {calls}"
     finally:
         await rag.finalize_storages()

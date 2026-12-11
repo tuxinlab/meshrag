@@ -897,7 +897,9 @@ class TestExternalKBMockEndpointsReadTheConfiguredKnowledgeBase:
         from unittest.mock import AsyncMock, MagicMock
 
         rag = MagicMock()
-        rag.aquery_data = AsyncMock(return_value={"status": "success", "data": {"chunks": []}})
+        rag.aquery_data = AsyncMock(
+            return_value={"status": "success", "data": {"chunks": []}}
+        )
         rag.aquery_llm = AsyncMock(
             return_value={
                 "status": "success",

@@ -329,7 +329,10 @@ class TestGuestTokenCannotBypassApiKey:
         token = api_key_client.get("/auth-status").json()["access_token"]
         resp = api_key_client.get(
             "/documents/status_counts?kb_id=default",
-            headers={"Authorization": f"Bearer {token}", "X-API-Key": "unit-test-key-42"},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "X-API-Key": "unit-test-key-42",
+            },
         )
         assert resp.status_code == 200, resp.text
 

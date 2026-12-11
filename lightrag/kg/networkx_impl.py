@@ -104,7 +104,6 @@ class NetworkXStorage(BaseGraphStorage):
             self.namespace, workspace=self.workspace
         )
 
-
     async def finalize(self):
         """Release this instance's update flag from process-wide state.
 

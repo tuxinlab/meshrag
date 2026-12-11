@@ -273,9 +273,12 @@ async def _handle_entity_relation_summary(
                     f"Summarizing {entity_or_relation_name}: empty summary, "
                     "keeping the original descriptions"
                 )
-                kept = truncate_list_by_token_size(
-                    current_list, lambda desc: desc, summary_context_size, tokenizer
-                ) or current_list[:1]
+                kept = (
+                    truncate_list_by_token_size(
+                        current_list, lambda desc: desc, summary_context_size, tokenizer
+                    )
+                    or current_list[:1]
+                )
                 return separator.join(kept), llm_was_used
 
         # Need to split into chunks - Map phase

@@ -122,11 +122,7 @@ class TestTokenSlicesKeepCharactersWhole:
         raw = cl100k.get_encoding("cl100k_base")
         text = "中文桥接说明" * 2
         ids = raw.encode(text)
-        bad = [
-            cut
-            for cut in range(1, len(ids))
-            if "\ufffd" in raw.decode(ids[:cut])
-        ]
+        bad = [cut for cut in range(1, len(ids)) if "\ufffd" in raw.decode(ids[:cut])]
         assert bad, "expected at least one character-splitting token boundary"
 
 
@@ -167,7 +163,11 @@ class TestParagraphChunkingRejectsNonPositiveChunkSize:
                 )
             with pytest.raises(ValueError) as exc:
                 chunking_by_paragraph_semantic(
-                    _char_tokenizer(), "x", 0, blocks_path=path, chunk_overlap_token_size=0
+                    _char_tokenizer(),
+                    "x",
+                    0,
+                    blocks_path=path,
+                    chunk_overlap_token_size=0,
                 )
             assert "chunk_token_size" in str(exc.value)
 

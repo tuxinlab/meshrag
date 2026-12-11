@@ -578,9 +578,7 @@ def _render_block_content(
             # expanded (and therefore JSON-escaped) cell text instead.
             expanded_rows = [
                 [
-                    _CELL_DRAWING_RE.sub(
-                        lambda m: _drawing(m.group(1)), str(cell)
-                    )
+                    _CELL_DRAWING_RE.sub(lambda m: _drawing(m.group(1)), str(cell))
                     for cell in row
                 ]
                 if isinstance(row, list)

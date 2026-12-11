@@ -241,7 +241,9 @@ async def test_by_file_path_record_has_no_id_field_but_id_lookup_works(tmp_path)
     """
     rag = await _build_rag(tmp_path)
     try:
-        await rag.doc_status.upsert({"doc-1": _doc("processed", "2026-01-01", "track-1")})
+        await rag.doc_status.upsert(
+            {"doc-1": _doc("processed", "2026-01-01", "track-1")}
+        )
 
         doc = await rag.doc_status.get_doc_by_file_path("same.txt")
         assert doc is not None

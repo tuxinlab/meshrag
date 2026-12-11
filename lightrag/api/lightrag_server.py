@@ -566,7 +566,9 @@ def create_app(args):
             role_timeout = kwargs.pop("timeout", None)
 
             # Use pre-processed configuration to avoid repeated parsing
-            kwargs["timeout"] = role_timeout if role_timeout is not None else llm_timeout
+            kwargs["timeout"] = (
+                role_timeout if role_timeout is not None else llm_timeout
+            )
             if config_cache.openai_llm_options:
                 kwargs.update(config_cache.openai_llm_options)
 
@@ -1240,8 +1242,7 @@ def create_app(args):
         role_llm_configs = build_role_llm_configs()
         if role_llm_configs:
             logger.info(
-                "Per-role LLM overrides active: "
-                + ", ".join(sorted(role_llm_configs))
+                "Per-role LLM overrides active: " + ", ".join(sorted(role_llm_configs))
             )
 
         def create_rag(workspace: str) -> LightRAG:

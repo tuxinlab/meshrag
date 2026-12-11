@@ -218,7 +218,9 @@ class TestFaissVectorSpaceMarker:
 
             asyncio.run(run())
 
-            meta_file = os.path.join(tmp_dir, "w", "faiss_index_entities.index.meta.json")
+            meta_file = os.path.join(
+                tmp_dir, "w", "faiss_index_entities.index.meta.json"
+            )
             with open(meta_file, encoding="utf-8") as f:
                 meta = json.load(f)
             assert meta["lightrag_embedding_model"] == "model-A"

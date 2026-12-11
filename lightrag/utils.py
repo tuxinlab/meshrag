@@ -1271,11 +1271,14 @@ def validate_workspace(workspace: str) -> str:
     if invalid:
         raise ValueError(
             f"Invalid workspace name {workspace!r}: must not contain any of "
-            f"< > : \" | ? * or control characters"
+            f'< > : " | ? * or control characters'
         )
     reserved = workspace.split(".")[0].upper()
     if reserved in {
-        "CON", "PRN", "AUX", "NUL",
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
         *(f"COM{i}" for i in range(1, 10)),
         *(f"LPT{i}" for i in range(1, 10)),
     }:
@@ -3619,9 +3622,7 @@ async def flush_storages_or_raise(storages: list[Any]) -> None:
         try:
             committed = await storage_inst.index_done_callback()
         except Exception as e:
-            raise IndexFlushError(
-                type(storage_inst).__name__, namespace, e
-            ) from e
+            raise IndexFlushError(type(storage_inst).__name__, namespace, e) from e
         if committed is False:
             raise IndexFlushError(
                 type(storage_inst).__name__,

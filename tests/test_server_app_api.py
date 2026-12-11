@@ -1565,7 +1565,9 @@ def test_relation_between_an_entity_and_itself_is_a_400(server_client):
         ({"query": "  \t\n", "mode": "naive"}, "must not be empty"),
     ],
 )
-def test_query_validation_refusal_reaches_the_client_as_422(server_client, payload, fragment):
+def test_query_validation_refusal_reaches_the_client_as_422(
+    server_client, payload, fragment
+):
     """A validator that raises must reach the client as the refusal it is.
 
     The query validators raise ValueError subclasses, and pydantic stores the
@@ -1644,7 +1646,11 @@ def test_query_response_keeps_the_knowledge_base_of_each_reference(server_client
             "llm_response": {"content": "答案", "is_streaming": False},
             "data": {
                 "references": [
-                    {"reference_id": "1", "file_path": "运维手册.txt", "kb_id": "finance"}
+                    {
+                        "reference_id": "1",
+                        "file_path": "运维手册.txt",
+                        "kb_id": "finance",
+                    }
                 ]
             },
             "metadata": {},

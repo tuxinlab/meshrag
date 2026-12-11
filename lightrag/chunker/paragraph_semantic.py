@@ -126,7 +126,9 @@ def _count_tokens(tokenizer: Tokenizer, text: str) -> int:
     return len(tokenizer.encode(text))
 
 
-def _character_safe_spans(tokenizer: Tokenizer, tokens: list[int]) -> list[tuple[int, int]]:
+def _character_safe_spans(
+    tokenizer: Tokenizer, tokens: list[int]
+) -> list[tuple[int, int]]:
     """Character span of every token of ``tokens``, decoded incrementally.
 
     A BPE token may cover a fraction of a multi-byte character (``鿿`` is
@@ -184,7 +186,9 @@ def _decode_token_suffix(
     """The last ``count`` tokens' text, on a character boundary."""
     if count <= 0:
         return ""
-    return _decode_token_range(tokenizer, text, tokens, len(tokens) - count, len(tokens))
+    return _decode_token_range(
+        tokenizer, text, tokens, len(tokens) - count, len(tokens)
+    )
 
 
 def _bounded_overlap(target_max: int, chunk_overlap_token_size: int) -> int:
@@ -2389,9 +2393,7 @@ def chunking_by_paragraph_semantic(
     # into one chunk per token, multiplying the extraction LLM calls. R
     # refuses this exact case the same way.
     if int(chunk_token_size) < 1:
-        raise ValueError(
-            f"chunk_token_size must be >= 1, got {chunk_token_size!r}"
-        )
+        raise ValueError(f"chunk_token_size must be >= 1, got {chunk_token_size!r}")
     target_max = int(chunk_token_size)
     target_ideal = max(int(target_max * _IDEAL_RATIO), 1)
     table_max = max(int(target_max * _TABLE_MAX_RATIO), 1)

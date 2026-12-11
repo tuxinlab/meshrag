@@ -47,7 +47,10 @@ class KnowledgeBaseDeletedDuringOperation(RuntimeError):
 def _namespace_vanished(exc: BaseException) -> bool:
     """Whether ``exc`` means the KB's shared namespaces were torn down mid-call."""
     text = str(exc)
-    return "not found in update flags" in text or "Shared dictionaries not initialized" in text
+    return (
+        "not found in update flags" in text
+        or "Shared dictionaries not initialized" in text
+    )
 
 
 class RAGManager:

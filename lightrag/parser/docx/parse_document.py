@@ -314,9 +314,7 @@ def _outline_level_value(elem) -> int | None:
     took the whole document FAILED. An unreadable level means "not a
     heading", which is what a missing value means anyway.
     """
-    raw = elem.get(
-        "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val"
-    )
+    raw = elem.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val")
     try:
         return int(raw)
     except (TypeError, ValueError):

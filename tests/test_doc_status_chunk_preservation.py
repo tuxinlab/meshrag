@@ -423,7 +423,13 @@ async def test_deleting_a_document_prunes_its_chunks_from_shared_graph_attribute
             }
         )
         await rag.text_chunks.upsert(
-            {dropped_chunk: {"content": "被删的文本", "full_doc_id": doc_id, "tokens": 4}}
+            {
+                dropped_chunk: {
+                    "content": "被删的文本",
+                    "full_doc_id": doc_id,
+                    "tokens": 4,
+                }
+            }
         )
         await rag.full_entities.upsert(
             {doc_id: {"entity_names": ["共享实体", "只属于被删文档"], "count": 2}}

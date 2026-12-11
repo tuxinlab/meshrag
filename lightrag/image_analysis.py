@@ -186,7 +186,7 @@ def inject_image_descriptions(text: str, descriptions: dict[str, str]) -> str:
         # A drawing inside a JSON table body has its quotes escaped
         # (``<drawing id=\"im-1\"``), so the plain form never matches there and
         # a picture in a table cell stayed undescribed. Try both spellings.
-        for tag in (f'<drawing id="{key}"', f'<drawing id=\\"{key}\\\"'):
+        for tag in (f'<drawing id="{key}"', f'<drawing id=\\"{key}\\"'):
             idx = text.find(tag)
             while idx != -1:
                 close = text.find("/>", idx)

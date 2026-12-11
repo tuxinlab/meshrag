@@ -99,7 +99,9 @@ class TestLegalXmlThatUsedToCrashTheParse:
 class TestMalformedOutlineLevel:
     """``w:outlineLvl`` without a usable value means "not a heading"."""
 
-    @pytest.mark.parametrize("outline", ["<w:outlineLvl/>", '<w:outlineLvl w:val="x"/>'])
+    @pytest.mark.parametrize(
+        "outline", ["<w:outlineLvl/>", '<w:outlineLvl w:val="x"/>']
+    )
     def test_unreadable_level_does_not_fail_the_document(self, tmp_path, outline):
         path = _write_docx(
             tmp_path / "outline.docx",
@@ -194,7 +196,9 @@ class TestPlaceholderTokens:
 
         parsed_dir = Path(result.blocks_path).parent
         # Sidecars are named after the document: <base>.tables.json.
-        tables_file = parsed_dir / f"{Path(result.blocks_path).name.split('.')[0]}.tables.json"
+        tables_file = (
+            parsed_dir / f"{Path(result.blocks_path).name.split('.')[0]}.tables.json"
+        )
         assert tables_file.exists(), list(parsed_dir.iterdir())
         # Keyed by id: {"version": ..., "tables": {"<table id>-<doc stem>": {...}}}.
         tables = json.loads(tables_file.read_text(encoding="utf-8"))["tables"]

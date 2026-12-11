@@ -600,9 +600,7 @@ async def chunking_by_semantic_vector(
     # into one chunk per token, multiplying the extraction LLM calls. R
     # refuses this exact case the same way.
     if int(chunk_token_size) < 1:
-        raise ValueError(
-            f"chunk_token_size must be >= 1, got {chunk_token_size!r}"
-        )
+        raise ValueError(f"chunk_token_size must be >= 1, got {chunk_token_size!r}")
     target_max = int(chunk_token_size)
 
     declared_budget = embedding_func.max_token_size

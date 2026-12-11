@@ -201,7 +201,7 @@ def parse_table_tag(text: str) -> tuple[str, list[Any]] | None:
     if open_match is not None:
         real_close = find_table_close(stripped, open_match.end())
         if real_close is not None:
-            body = stripped[open_match.end():real_close]
+            body = stripped[open_match.end() : real_close]
     try:
         rows = json.loads(body)
     except json.JSONDecodeError:

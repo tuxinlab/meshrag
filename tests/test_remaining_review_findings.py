@@ -48,12 +48,14 @@ _DRAWING = (
     '<pic:blipFill><a:blip r:embed="rId9"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>'
     '<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="952500"/></a:xfrm>'
     '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>'
-    '</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>'
+    "</a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"
 )
 
 
 def _png(width: int = 8, height: int = 8) -> bytes:
-    raw = b"".join(b"\x00" + bytes([(x * 30) % 256, 100, 200] * width) for x in range(height))
+    raw = b"".join(
+        b"\x00" + bytes([(x * 30) % 256, 100, 200] * width) for x in range(height)
+    )
 
     def chunk(tag: bytes, data: bytes) -> bytes:
         return (
@@ -117,7 +119,10 @@ class TestZipBombGuardOnTheUploadPath:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             z.writestr("[Content_Types].xml", "<Types/>")
-            z.writestr("word/document.xml", b"<w:document>" + b"A" * (200 * 1024 * 1024) + b"</w:document>")
+            z.writestr(
+                "word/document.xml",
+                b"<w:document>" + b"A" * (200 * 1024 * 1024) + b"</w:document>",
+            )
         with pytest.raises(DocxDecompressionBudgetError):
             _extract_docx(buf.getvalue())
 
@@ -248,7 +253,7 @@ class TestAssetFilenamesArePortable:
     """A ZIP member may carry characters Windows cannot store."""
 
     @pytest.mark.parametrize(
-        "suggested", ["a?b.png", "a*b.png", 'x|y<z>.png', "a:b.png", 'a"b.png']
+        "suggested", ["a?b.png", "a*b.png", "x|y<z>.png", "a:b.png", 'a"b.png']
     )
     def test_windows_invalid_characters_are_replaced(self, suggested):
         from lightrag.sidecar.writer import safe_asset_filename
@@ -352,7 +357,9 @@ class TestTableWithCellDrawingStaysValidJson:
 
         rows = [
             json.loads(line)
-            for line in Path(result.blocks_path).read_text(encoding="utf-8").splitlines()
+            for line in Path(result.blocks_path)
+            .read_text(encoding="utf-8")
+            .splitlines()
             if line.strip()
         ]
         content = next(r for r in rows if r.get("type") == "content")["content"]
@@ -396,7 +403,7 @@ class TestDescriptionInjectionIntoATableCell:
         assert out_plain.index("[Image: DESC]") > out_plain.index("/>")
 
         # Inside a JSON body every quote of the tag is backslash-escaped.
-        escaped = json.dumps([["x <drawing id=\"im-1\" format=\"png\" /> y"]])
+        escaped = json.dumps([['x <drawing id="im-1" format="png" /> y']])
         assert '\\"' in escaped, escaped
         out_escaped = inject_image_descriptions(escaped, {"im-1": "DESC"})
         assert "[Image: DESC]" in out_escaped

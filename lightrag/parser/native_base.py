@@ -224,6 +224,7 @@ class NativeParserBase(BaseParser):
     async def parse(self, ctx: ParseContext) -> ParseResult:
         from lightrag.parser.routing import decode_parse_engine, encode_parse_engine
         from lightrag.sidecar import write_sidecar
+
         # MeshRAG keeps these two helpers in utils rather than a separate
         # utils_pipeline module, so the parser does not drag the pipeline layer in.
         from lightrag.utils import make_lightrag_doc_content, sidecar_uri_for

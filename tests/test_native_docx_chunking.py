@@ -197,9 +197,9 @@ class TestParagraphSemanticChunking:
 
         for chunk in chunks:
             body = chunk["content"]
-            assert not ("甲节内容" in body and "乙节内容" in body), (
-                "a chunk mixed content from two sections"
-            )
+            assert not (
+                "甲节内容" in body and "乙节内容" in body
+            ), "a chunk mixed content from two sections"
 
     def test_subheading_inherits_parent_breadcrumb(self):
         d = tempfile.mkdtemp()

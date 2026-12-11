@@ -3742,7 +3742,10 @@ class LightRAG(_RoleLLMMixin):
                 "status": "failure",
                 "message": f"Query failed: {detail}",
                 "data": {},
-                "metadata": {"failure_reason": "exception", "error_type": type(e).__name__},
+                "metadata": {
+                    "failure_reason": "exception",
+                    "error_type": type(e).__name__,
+                },
                 "llm_response": {
                     "content": None,
                     "response_iterator": None,

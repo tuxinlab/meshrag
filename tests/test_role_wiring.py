@@ -118,9 +118,9 @@ class TestQueryPathUsesRoles:
     def test_query_entry_points_build_full_config(self):
         sources = self._sources_with_asdict()
         for name, src in sources.items():
-            assert "asdict(self)" not in src, (
-                f"{name} passes a snapshot without role_llm_funcs"
-            )
+            assert (
+                "asdict(self)" not in src
+            ), f"{name} passes a snapshot without role_llm_funcs"
             assert "_build_global_config()" in src, f"{name} must build the full config"
 
     def test_pipeline_entry_points_build_full_config(self):
@@ -168,9 +168,7 @@ class TestRoleModelNameReachesBindingsThatReadItFromConfig:
             )
             return "ok"
 
-        self._rag_instance = self._rag_with_role(
-            func=probe, model_name="qwen3.5:0.8b"
-        )
+        self._rag_instance = self._rag_with_role(func=probe, model_name="qwen3.5:0.8b")
         rag = self._rag_instance
         rag.llm_response_cache.global_config["llm_model_name"] = "base-model"
 

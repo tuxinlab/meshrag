@@ -3315,10 +3315,8 @@ def create_document_routes(
                         # 覆盖模式：删除已有文档，继续插入流程
                         # get_doc_by_file_path 的返回值是否带 id 取决于后端（JSON/Redis
                         # 不带，PG/Mongo 带），必须单独取 id 才能跨后端一致。
-                        existing_doc_id = (
-                            await rag.doc_status.get_doc_id_by_file_path(
-                                request.file_source
-                            )
+                        existing_doc_id = await rag.doc_status.get_doc_id_by_file_path(
+                            request.file_source
                         )
                         if existing_doc_id:
                             logger.info(
@@ -3518,8 +3516,8 @@ def create_document_routes(
                                                     "Retry once it is idle."
                                                 ),
                                             )
-                                        overwrite_delete = (
-                                            await rag.adelete_by_doc_id(existing_doc_id)
+                                        overwrite_delete = await rag.adelete_by_doc_id(
+                                            existing_doc_id
                                         )
                                         if overwrite_delete.status not in (
                                             "success",

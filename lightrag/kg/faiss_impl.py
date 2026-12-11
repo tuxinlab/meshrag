@@ -93,7 +93,10 @@ class FaissVectorDBStorage(BaseVectorStorage):
 
     @staticmethod
     def _marker_fields() -> set[str]:
-        from lightrag.kg.vector_space import VECTOR_SPACE_DIM_KEY, VECTOR_SPACE_MODEL_KEY
+        from lightrag.kg.vector_space import (
+            VECTOR_SPACE_DIM_KEY,
+            VECTOR_SPACE_MODEL_KEY,
+        )
 
         return {VECTOR_SPACE_MODEL_KEY, VECTOR_SPACE_DIM_KEY}
 
@@ -110,9 +113,7 @@ class FaissVectorDBStorage(BaseVectorStorage):
             return None
         if not isinstance(payload, dict):
             return None
-        marker = {
-            key: payload[key] for key in self._marker_fields() if key in payload
-        }
+        marker = {key: payload[key] for key in self._marker_fields() if key in payload}
         return marker or None
 
     async def initialize(self):
@@ -125,7 +126,6 @@ class FaissVectorDBStorage(BaseVectorStorage):
         self._storage_lock = get_namespace_lock(
             self.namespace, workspace=self.workspace
         )
-
 
     async def finalize(self):
         """Release this instance's update flag from process-wide state.

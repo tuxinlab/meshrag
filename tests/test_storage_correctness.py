@@ -427,7 +427,10 @@ class TestNanoDeferredDeletes:
 
                 # The stored row keeps the relation's content (keywords,
                 # endpoints and description), which is what it is found by.
-                for src, tgt, text in (("甲", "乙", "再次相关"), ("甲", "丙", "甲与丙相关")):
+                for src, tgt, text in (
+                    ("甲", "乙", "再次相关"),
+                    ("甲", "丙", "甲与丙相关"),
+                ):
                     a, b = sorted((src, tgt))
                     rel_id = compute_mdhash_id(a + b, prefix="rel-")
                     row = await rel_vdb.get_by_id(rel_id)
@@ -506,9 +509,7 @@ class TestAdminWriteGateWaitsForPipeline:
                 status = await get_namespace_data(
                     "pipeline_status", workspace=rag.workspace
                 )
-                lock = get_namespace_lock(
-                    "pipeline_status", workspace=rag.workspace
-                )
+                lock = get_namespace_lock("pipeline_status", workspace=rag.workspace)
                 async with lock:
                     status["busy"] = True
 
@@ -554,9 +555,7 @@ class TestAdminWriteGateWaitsForPipeline:
                 status = await get_namespace_data(
                     "pipeline_status", workspace=rag.workspace
                 )
-                lock = get_namespace_lock(
-                    "pipeline_status", workspace=rag.workspace
-                )
+                lock = get_namespace_lock("pipeline_status", workspace=rag.workspace)
                 async with lock:
                     status["busy"] = True
 
@@ -635,7 +634,9 @@ class TestSelfLoopRelation:
             )
             await rag.initialize_storages()
             try:
-                await rag.acreate_entity("甲", {"description": "实体甲", "entity_type": "概念"})
+                await rag.acreate_entity(
+                    "甲", {"description": "实体甲", "entity_type": "概念"}
+                )
 
                 with pytest.raises(ValueError) as exc:
                     await asyncio.wait_for(
@@ -655,7 +656,9 @@ class TestSelfLoopRelation:
                     compute_mdhash_id("甲甲", prefix="rel-")
                 )
                 await asyncio.wait_for(
-                    rag.acreate_entity("乙", {"description": "实体乙", "entity_type": "概念"}),
+                    rag.acreate_entity(
+                        "乙", {"description": "实体乙", "entity_type": "概念"}
+                    ),
                     timeout=5,
                 )
                 await asyncio.wait_for(
