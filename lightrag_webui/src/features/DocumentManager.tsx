@@ -1404,7 +1404,7 @@ export default function DocumentManager() {
                             )}
                           </div>
                         </TableHead>
-                        <TableHead className="w-[200px]">{t('documentPanel.documentManager.columns.summary')}</TableHead>
+                        <TableHead className="w-[188px]">{t('documentPanel.documentManager.columns.summary')}</TableHead>
                         <TableHead className="w-24">{t('documentPanel.documentManager.columns.status')}</TableHead>
                         <TableHead className="w-16">{t('documentPanel.documentManager.columns.length')}</TableHead>
                         <TableHead className="w-16">{t('documentPanel.documentManager.columns.chunks')}</TableHead>
@@ -1434,10 +1434,10 @@ export default function DocumentManager() {
                             )}
                           </div>
                         </TableHead>
-                        <TableHead className="w-12 text-center">
+                        <TableHead className="w-[60px] text-center whitespace-nowrap">
                           {t('documentPanel.documentManager.columns.actions', { defaultValue: 'Actions' })}
                         </TableHead>
-                        <TableHead className="w-11 text-center">
+                        <TableHead className="w-14 text-center whitespace-nowrap">
                           {t('documentPanel.documentManager.columns.select')}
                         </TableHead>
                       </TableRow>
@@ -1469,7 +1469,7 @@ export default function DocumentManager() {
                               </div>
                             )}
                           </TableCell>
-                          <TableCell className="w-[200px]">
+                          <TableCell className="w-[188px]">
                             {/* The tooltip is position:fixed, so it escapes
                                 clipping on its own. The wrapper must still
                                 clip, or the full summary width decides this
@@ -1544,7 +1544,7 @@ export default function DocumentManager() {
                               <PencilIcon className="size-3.5" />
                             </Button>
                           </TableCell>
-                          <TableCell className="w-11 text-center">
+                          <TableCell className="w-14 text-center">
                             <Checkbox
                               checked={selectedDocIds.includes(doc.id)}
                               onCheckedChange={(checked) => handleDocumentSelect(doc.id, checked === true)}
