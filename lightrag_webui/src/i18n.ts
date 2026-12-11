@@ -53,6 +53,18 @@ i18n
     returnNull: false,
   })
 
+// Arabic is the only right-to-left locale the UI ships. i18next knows that
+// much (`dir()`), but nothing ever applied it to the document, so the whole
+// layout stayed left-to-right for Arabic readers. Setting the attribute on
+// <html> flips every logical property the app already uses.
+const applyDirection = (language: string) => {
+  document.documentElement.setAttribute('dir', i18n.dir(language))
+}
+
+applyDirection(i18n.language)
+
+i18n.on('languageChanged', applyDirection)
+
 // Subscribe to language changes
 useSettingsStore.subscribe((state) => {
   const currentLanguage = state.language
