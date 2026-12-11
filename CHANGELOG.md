@@ -4,6 +4,90 @@ All notable changes to MeshRAG are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.4.0] — 2026-12-11
+
+Feature release: new ingestion paths (native DOCX, semantic chunking, VLM
+image descriptions), per-role model configuration, measured token budgets,
+and a security pass over the API surface. Every fix below was reproduced
+against a real backend before it was changed.
+
+### Added
+
+- **Native DOCX parsing** that keeps content unusual-but-legal OOXML used to
+  lose, with heading-aware chunking driven by the document's own outline.
+- **Semantic vector chunking** (`CHUNKING_STRATEGY=V`), which groups
+  paragraphs by embedding similarity instead of fixed boundaries.
+- **VLM image analysis**: parsed images are described by a vision model and
+  the descriptions become retrievable chunks.
+- **Per-role LLM configuration**, so extraction, query answering and vision
+  can each use a different model. The registry, the query API and the WebUI
+  model manager all read from it.
+- **Measured token budgets** with heading-aware context assembly, replacing
+  the proportional split that silently truncated large contexts.
+- **Section paths on chunk references**, exposed through `/query` and shown
+  in the retrieval panel, so an answer can point at the part of a document a
+  chunk came from.
+- `POST /documents/upload` accepts `force=true` to bypass dedup and re-parse
+  in place.
+- `GET /knowledge_bases/stats` returns per-base document and entity counts.
+- The query minimum is now enforced identically by the server and the UI,
+  including CJK text.
+
+### Changed
+
+- Document upload reports `already_processed` and `processing` per file
+  instead of failing the batch.
+- Reasoning-model output has its inline trace stripped on every path that
+  reads a model response.
+- A busy graph write answers 503 (retryable) rather than 500.
+- Insert and update endpoints refuse to overwrite a document while the
+  ingestion pipeline is busy, instead of reporting success and losing the
+  write.
+- A query that races a knowledge-base deletion answers 409 instead of 500.
+
+### Fixed
+
+- Namespace storage failures during shutdown are surfaced instead of being
+  swallowed, which previously left the vector store inconsistent.
+- A deleted document's chunks no longer survive on the graph.
+- Document ids resolve through `get_doc_id_by_file_path` so a renamed file
+  keeps its history.
+- The chunker never splits a drawing or equation away from its description,
+  keeps characters whole, and refuses degenerate chunk sizes.
+- The single-writer gate waits for an in-progress ingestion rather than
+  dropping the request.
+- Storage commits survive a write that does not land, and the document status
+  is committed last so a crash cannot record a document as done before its
+  data exists.
+- Path and file handling hardened, including Windows-invalid workspace names.
+- WebUI: a dialog's scroll lock can no longer freeze the whole page; clicking
+  a graph node no longer blanks the application; a graph refresh no longer
+  overwrites an in-progress edit; a relationship between an entity and itself
+  is refused.
+- WebUI: the shared `Input` component regained its `w-full` base class (a
+  missing shadcn base left fields at the browser's ~20-character default),
+  `CardTitle` regained its heading scale, and the document table no longer
+  grows past its container.
+- WebUI: the login page reports what it actually wants — an API key in key
+  mode, credentials in account mode — instead of labelling the submit button
+  "Save" and probing the whitelisted `/health` endpoint, which accepted any
+  key.
+- Eleven locale files were missing keys, including `retrieval.hitChunks`,
+  which was absent from English as well. A test now compares every locale
+  against English.
+
+### Security
+
+- A guest token no longer stands in for the API key. `/auth-status` mints one
+  for anyone who asks, so in API-key mode it now falls through to key
+  validation; account mode still refuses it outright.
+- `/auth-status` reports `api_key_required`, so the WebUI asks for the key
+  instead of signing in as a guest that every request rejects.
+- Deleting a knowledge base that does not exist answers 404 instead of
+  "deleted successfully".
+- A failed query reports its real reason instead of an empty "Query failed:",
+  and skipped-but-unknown base ids are returned in metadata.
+
 ## [1.3.2] — 2026-11-18
 
 Security patch release clearing all 115 Dependabot dependency alerts on the
