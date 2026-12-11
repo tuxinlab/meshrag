@@ -23,6 +23,11 @@ classifiers = [
 dependencies = [
     "aiohttp",
     "configparser",
+    # The native DOCX/ODF parser and the markdown XML path read OOXML through
+    # defusedxml, which also blocks XML entity-expansion bombs. It used to
+    # arrive only as a transitive dependency of docling, so a plain
+    # `pip install -e .[api]` shipped without a DOCX parser at all.
+    "defusedxml>=0.7.1",
     "google-api-core>=2.0.0,<3.0.0",
     "google-genai>=1.0.0,<2.0.0",
     "json_repair",
