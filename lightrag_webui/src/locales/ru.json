@@ -64,6 +64,7 @@
     "saving": "Сохранение...",
     "saveFailed": "Ошибка сохранения",
     "delete": "Удалить",
+    "actions": "Действия",
     "refresh": "Обновить",
     "edit": "Редактировать",
     "saveSuccess": "Сохранено",
@@ -528,7 +529,8 @@
         "relationships": "Связи",
         "chunks": "Фрагменты",
         "references": "Ссылки"
-      }
+      },
+      "hitChunks": "Найденные фрагменты"
     },
     "querySettings": {
       "parametersTitle": "Параметры",
@@ -616,7 +618,9 @@
       "groupParams": "Параметры извлечения",
       "groupOutput": "Вывод",
       "streamOn": "Поток",
-      "streamOff": "Блокировка"
+      "streamOff": "Блокировка",
+      "collapse": "Свернуть панель",
+      "expand": "Показать параметры"
     }
   },
   "apiSite": {
@@ -626,7 +630,8 @@
     "title": "Требуется API ключ",
     "description": "Пожалуйста, введите ваш API ключ для доступа к сервису",
     "placeholder": "Введите ваш API ключ",
-    "save": "Сохранить"
+    "save": "Сохранить",
+    "invalid": "Ключ API отклонён"
   },
   "pagination": {
     "showing": "Показано {{start}} - {{end}} из {{total}} записей",

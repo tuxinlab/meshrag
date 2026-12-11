@@ -64,6 +64,7 @@
     "saving": "Збереження...",
     "saveFailed": "Збереження не вдалося",
     "delete": "Видалити",
+    "actions": "Дії",
     "refresh": "Оновити",
     "edit": "Редагувати",
     "saveSuccess": "Збережено",
@@ -528,7 +529,8 @@
         "relationships": "Зв'язки",
         "chunks": "Фрагменти",
         "references": "Посилання"
-      }
+      },
+      "hitChunks": "Знайдені фрагменти"
     },
     "querySettings": {
       "parametersTitle": "Параметри",
@@ -616,7 +618,9 @@
       "groupParams": "Параметри пошуку",
       "groupOutput": "Виведення",
       "streamOn": "потокове",
-      "streamOff": "блокувальне"
+      "streamOff": "блокувальне",
+      "collapse": "Згорнути панель",
+      "expand": "Показати параметри"
     }
   },
   "apiSite": {
@@ -626,7 +630,8 @@
     "title": "Потрібен API ключ",
     "description": "Будь ласка, введіть ваш API ключ для доступу до сервісу",
     "placeholder": "Введіть ваш API ключ",
-    "save": "Зберегти"
+    "save": "Зберегти",
+    "invalid": "Ключ API відхилено"
   },
   "pagination": {
     "showing": "Показано {{start}} до {{end}} з {{total}} записів",

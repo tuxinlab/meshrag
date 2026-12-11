@@ -64,6 +64,7 @@
     "saving": "Đang lưu...",
     "saveFailed": "Lưu thất bại",
     "delete": "Xóa",
+    "actions": "Thao tác",
     "refresh": "Làm mới",
     "edit": "Chỉnh sửa",
     "saveSuccess": "Đã lưu",
@@ -528,7 +529,8 @@
         "relationships": "Mối quan hệ",
         "chunks": "Đoạn",
         "references": "Tham chiếu"
-      }
+      },
+      "hitChunks": "Đoạn trúng"
     },
     "querySettings": {
       "parametersTitle": "Tham Số",
@@ -616,7 +618,9 @@
       "groupParams": "Tham số truy xuất",
       "groupOutput": "Đầu ra",
       "streamOn": "Phát trực tiếp",
-      "streamOff": "Chặn"
+      "streamOff": "Chặn",
+      "collapse": "Thu gọn bảng",
+      "expand": "Hiện tham số"
     }
   },
   "apiSite": {
@@ -626,7 +630,8 @@
     "title": "Cần Có Khóa API",
     "description": "Vui lòng nhập khóa API để truy cập dịch vụ",
     "placeholder": "Nhập khóa API của bạn",
-    "save": "Lưu"
+    "save": "Lưu",
+    "invalid": "Khóa API bị từ chối"
   },
   "pagination": {
     "showing": "Hiển thị {{start}} đến {{end}} của {{total}} mục",

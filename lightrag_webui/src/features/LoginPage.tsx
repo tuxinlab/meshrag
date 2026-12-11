@@ -1,9 +1,9 @@
 import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useAuthStore } from '@/stores/state'
+import { useAuthStore, useBackendState } from '@/stores/state'
 import { useSettingsStore } from '@/stores/settings'
-import { loginToServer, getAuthStatus, checkHealth } from '@/api/lightrag'
-import { canAutoGuestLogin, errorMessage } from '@/lib/utils'
+import { loginToServer, getAuthStatus, listKnowledgeBases } from '@/api/lightrag'
+import { canAutoGuestLogin } from '@/lib/utils'
 import { toast } from 'sonner'
 import { useTranslation } from 'react-i18next'
 import { Card, CardContent, CardHeader } from '@/components/ui/Card'
@@ -104,29 +104,39 @@ const LoginPage = () => {
         toast.error(t('apiKeyAlert.description'))
         return
       }
+      const previousKey = useSettingsStore.getState().apiKey
       try {
         setLoading(true)
         useSettingsStore.getState().setApiKey(apiKey.trim())
+        // A guest token left over from an earlier session would ride along on
+        // the probe below; the backend validates the token first, so a stale
+        // one answers 401 and the key never gets checked. The probe needs a
+        // clean slate, and the fresh guest token is fetched afterwards.
+        localStorage.removeItem('LIGHTRAG-API-TOKEN')
+        // /health is on the auth whitelist, so it answers 200 for any key and
+        // cannot prove anything. /knowledge_bases is protected: a wrong key is
+        // a 403 there, which is the cheapest honest probe available.
+        await listKnowledgeBases()
         const status = await getAuthStatus()
         const token = status.access_token
         if (!token) {
           throw new Error('No guest token returned')
         }
-        // Verify the key before letting the app load: a wrong key would
-        // otherwise land the user on an empty shell full of 403 toasts.
-        const check = await checkHealth()
-        if ('status' in check && check.status !== 'healthy') {
-          throw new Error(('message' in check && check.message) || 'API key rejected')
-        }
         login(token, true, status.core_version, status.api_version,
           status.webui_title || null, status.webui_description || null)
+        // A refused probe while the user was typing left an "API Key required"
+        // message in the shared store; clear it, or App opens the key dialog
+        // again the moment it mounts.
+        useBackendState.getState().clear()
         sessionStorage.setItem('VERSION_CHECKED_FROM_LOGIN', 'true')
-        toast.success(t('apiKeyAlert.save'))
+        toast.success(t('login.successMessage'))
         navigate('/')
       } catch (error) {
         console.error('API key login failed:', error)
-        useSettingsStore.getState().setApiKey(null)
-        toast.error(`${t('apiKeyAlert.title')}: ${errorMessage(error)}`)
+        // Restore the previous key: a typo must not also erase a working one.
+        useSettingsStore.getState().setApiKey(previousKey)
+        setApiKey(previousKey || '')
+        toast.error(t('apiKeyAlert.invalid'))
       } finally {
         setLoading(false)
       }
@@ -203,7 +213,9 @@ const LoginPage = () => {
             <div className="text-center space-y-2">
               <h1 className="text-3xl font-bold tracking-tight">MeshRAG</h1>
               <p className="text-muted-foreground text-sm">
-                {t('login.description')}
+                {needsApiKey
+                  ? t('apiKeyAlert.description')
+                  : t('login.description')}
               </p>
             </div>
           </div>
@@ -224,9 +236,6 @@ const LoginPage = () => {
                   autoComplete="off"
                   className="h-11"
                 />
-                <p className="text-muted-foreground text-xs">
-                  {t('apiKeyAlert.description')}
-                </p>
               </div>
             ) : (
               <>
@@ -264,7 +273,11 @@ const LoginPage = () => {
               className="w-full h-11 text-base font-medium mt-2"
               disabled={loading}
             >
-              {loading ? t('login.loggingIn') : t('apiKeyAlert.save')}
+              {loading
+                ? t('login.loggingIn')
+                : needsApiKey
+                  ? t('apiKeyAlert.save')
+                  : t('login.loginButton')}
             </Button>
           </form>
         </CardContent>

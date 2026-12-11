@@ -64,6 +64,7 @@
     "saving": "Speichern...",
     "saveFailed": "Speichern fehlgeschlagen",
     "delete": "Löschen",
+    "actions": "Aktionen",
     "refresh": "Aktualisieren",
     "edit": "Bearbeiten",
     "saveSuccess": "Gespeichert",
@@ -528,7 +529,8 @@
         "relationships": "Beziehungen",
         "chunks": "Chunks",
         "references": "Referenzen"
-      }
+      },
+      "hitChunks": "Gefundene Chunks"
     },
     "querySettings": {
       "parametersTitle": "Parameter",
@@ -616,7 +618,9 @@
       "groupParams": "Abrufparameter",
       "groupOutput": "Ausgabe",
       "streamOn": "Streaming",
-      "streamOff": "Blockierend"
+      "streamOff": "Blockierend",
+      "collapse": "Panel einklappen",
+      "expand": "Parameter anzeigen"
     }
   },
   "apiSite": {
@@ -626,7 +630,8 @@
     "title": "API-Schlüssel ist erforderlich",
     "description": "Bitte geben Sie Ihren API-Schlüssel ein, um auf den Dienst zuzugreifen",
     "placeholder": "API-Schlüssel eingeben",
-    "save": "Speichern"
+    "save": "Speichern",
+    "invalid": "Der API-Schlüssel ist ungültig"
   },
   "pagination": {
     "showing": "Zeige {{start}} bis {{end}} von {{total}} Einträgen",

@@ -64,6 +64,7 @@
     "saving": "儲存中...",
     "saveFailed": "儲存失敗",
     "delete": "刪除",
+    "actions": "操作",
     "refresh": "重新整理",
     "edit": "編輯",
     "saveSuccess": "已儲存",
@@ -528,7 +529,8 @@
         "relationships": "關係",
         "chunks": "區塊",
         "references": "參考資料"
-      }
+      },
+      "hitChunks": "命中區塊"
     },
     "querySettings": {
       "parametersTitle": "參數",
@@ -616,7 +618,9 @@
       "groupParams": "檢索參數",
       "groupOutput": "輸出",
       "streamOn": "串流",
-      "streamOff": "封鎖"
+      "streamOff": "封鎖",
+      "collapse": "收合面板",
+      "expand": "顯示參數"
     }
   },
   "apiSite": {
@@ -626,7 +630,8 @@
     "title": "需要 API key",
     "description": "請輸入您的 API key 以存取服務",
     "placeholder": "請輸入 API key",
-    "save": "儲存"
+    "save": "儲存",
+    "invalid": "API key 無效，請檢查後重試"
   },
   "pagination": {
     "showing": "顯示第 {{start}} 到 {{end}} 筆，共 {{total}} 筆記錄",

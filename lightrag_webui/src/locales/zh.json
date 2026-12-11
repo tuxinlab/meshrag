@@ -529,7 +529,8 @@
         "relationships": "关系",
         "chunks": "文本块",
         "references": "引用"
-      }
+      },
+      "hitChunks": "命中文本块"
     },
     "querySettings": {
       "parametersTitle": "参数",
@@ -629,7 +630,8 @@
     "title": "需要 API Key",
     "description": "请输入您的 API Key 以访问服务",
     "placeholder": "请输入 API Key",
-    "save": "保存"
+    "save": "保存",
+    "invalid": "API Key 无效，请检查后重试"
   },
   "pagination": {
     "showing": "显示第 {{start}} 到 {{end}} 条，共 {{total}} 条记录",

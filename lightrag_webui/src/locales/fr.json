@@ -64,6 +64,7 @@
     "saving": "Sauvegarde en cours...",
     "saveFailed": "Échec de la sauvegarde",
     "delete": "Supprimer",
+    "actions": "Actions",
     "refresh": "Actualiser",
     "edit": "Modifier",
     "saveSuccess": "Enregistré",
@@ -528,7 +529,8 @@
         "relationships": "Relations",
         "chunks": "Blocs",
         "references": "Références"
-      }
+      },
+      "hitChunks": "Blocs trouvés"
     },
     "querySettings": {
       "parametersTitle": "Paramètres",
@@ -616,7 +618,9 @@
       "groupParams": "Paramètres de récupération",
       "groupOutput": "Sortie",
       "streamOn": "streaming",
-      "streamOff": "Bloquant"
+      "streamOff": "Bloquant",
+      "collapse": "Réduire le panneau",
+      "expand": "Afficher les paramètres"
     }
   },
   "apiSite": {
@@ -626,7 +630,8 @@
     "title": "Clé API requise",
     "description": "Veuillez entrer votre clé API pour accéder au service",
     "placeholder": "Entrez votre clé API",
-    "save": "Sauvegarder"
+    "save": "Sauvegarder",
+    "invalid": "La clé API a été rejetée"
   },
   "pagination": {
     "showing": "Affichage de {{start}} à {{end}} sur {{total}} entrées",

@@ -69,6 +69,10 @@ function KnowledgeBaseSwitcher() {
 export default function SiteHeader() {
   const { t } = useTranslation()
   const { isGuestMode, coreVersion, apiVersion, username, webuiTitle, webuiDescription } = useAuthStore()
+  // API-key deployments ride on a guest token too, but calling that "login
+  // free" tells the user their key went unused. The badge is only honest when
+  // no key is configured.
+  const hasApiKey = useSettingsStore.use.apiKey() !== null
 
   const versionDisplay = (coreVersion && apiVersion)
     ? `${coreVersion}/${apiVersion}`
@@ -115,7 +119,7 @@ export default function SiteHeader() {
 
       <nav className="flex min-w-0 flex-1 items-center justify-end">
         <div className="flex items-center gap-2">
-          {isGuestMode && (
+          {isGuestMode && !hasApiKey && (
             <div className="px-2 py-1 text-xs bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200 rounded-md">
               {t('login.guestMode', 'Guest Mode')}
             </div>

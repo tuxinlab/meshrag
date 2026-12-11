@@ -64,6 +64,7 @@
     "saving": "جارٍ الحفظ...",
     "saveFailed": "فشل الحفظ",
     "delete": "حذف",
+    "actions": "الإجراءات",
     "refresh": "تحديث",
     "edit": "تعديل",
     "saveSuccess": "تم الحفظ",
@@ -528,7 +529,8 @@
         "relationships": "العلاقات",
         "chunks": "الأجزاء",
         "references": "المراجع"
-      }
+      },
+      "hitChunks": "الأجزاء المطابقة"
     },
     "querySettings": {
       "parametersTitle": "المعلمات",
@@ -616,7 +618,9 @@
       "groupParams": "معلمات الاسترجاع",
       "groupOutput": "الإخراج",
       "streamOn": "التدفق",
-      "streamOff": "غير متدفق"
+      "streamOff": "غير متدفق",
+      "collapse": "طي اللوحة",
+      "expand": "إظهار المعلمات"
     }
   },
   "apiSite": {
@@ -626,7 +630,8 @@
     "title": "مفتاح واجهة برمجة التطبيقات مطلوب",
     "description": "الرجاء إدخال مفتاح واجهة برمجة التطبيقات للوصول إلى الخدمة",
     "placeholder": "أدخل مفتاح واجهة برمجة التطبيقات",
-    "save": "حفظ"
+    "save": "حفظ",
+    "invalid": "مفتاح API غير صالح"
   },
   "pagination": {
     "showing": "عرض {{start}} إلى {{end}} من أصل {{total}} إدخالات",
