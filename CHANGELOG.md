@@ -6,86 +6,161 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [1.4.0] — 2026-12-11
 
+功能发布：新增三条 ingestion 路径（原生 DOCX 解析、语义分块、VLM 图片描述）、
+按角色配置模型、实测 token 预算，以及一轮 API 安全加固。以下每一项修复都在
+真实后端上复现并验证过。
+
 Feature release: new ingestion paths (native DOCX, semantic chunking, VLM
 image descriptions), per-role model configuration, measured token budgets,
 and a security pass over the API surface. Every fix below was reproduced
 against a real backend before it was changed.
 
-### Added
+### Added / 新增
 
-- **Native DOCX parsing** that keeps content unusual-but-legal OOXML used to
+- **原生 DOCX 解析**：保留过去会丢失的"合法但非常规" OOXML 内容，并按文档
+  自身大纲做标题感知分块。
+  **Native DOCX parsing** that keeps content unusual-but-legal OOXML used to
   lose, with heading-aware chunking driven by the document's own outline.
-- **Semantic vector chunking** (`CHUNKING_STRATEGY=V`), which groups
+
+- **语义向量分块**（`CHUNKING_STRATEGY=V`）：按段落嵌入相似度分组，而非固定
+  边界。
+  **Semantic vector chunking** (`CHUNKING_STRATEGY=V`), which groups
   paragraphs by embedding similarity instead of fixed boundaries.
-- **VLM image analysis**: parsed images are described by a vision model and
+
+- **VLM 图片分析**：解析出的图片由视觉模型生成描述，描述本身成为可检索的
+  文本块。
+  **VLM image analysis**: parsed images are described by a vision model and
   the descriptions become retrievable chunks.
-- **Per-role LLM configuration**, so extraction, query answering and vision
+
+- **按角色的 LLM 配置**：抽取、问答、视觉可各用不同模型。模型注册表、查询
+  API 和 WebUI 模型管理页统一读取该配置。
+  **Per-role LLM configuration**, so extraction, query answering and vision
   can each use a different model. The registry, the query API and the WebUI
   model manager all read from it.
-- **Measured token budgets** with heading-aware context assembly, replacing
+
+- **实测 token 预算**与标题感知的上下文组装，取代了此前会静默截断大上下文
+  的按比例切分。
+  **Measured token budgets** with heading-aware context assembly, replacing
   the proportional split that silently truncated large contexts.
-- **Section paths on chunk references**, exposed through `/query` and shown
+
+- **文本块引用带上章节路径**，通过 `/query` 暴露并在检索面板显示，答案可以
+  指出文本块来自文档的哪一部分。
+  **Section paths on chunk references**, exposed through `/query` and shown
   in the retrieval panel, so an answer can point at the part of a document a
   chunk came from.
-- `POST /documents/upload` accepts `force=true` to bypass dedup and re-parse
+
+- `POST /documents/upload` 接受 `force=true`，跳过去重并原地重新解析。
+  `POST /documents/upload` accepts `force=true` to bypass dedup and re-parse
   in place.
-- `GET /knowledge_bases/stats` returns per-base document and entity counts.
-- The query minimum is now enforced identically by the server and the UI,
+
+- `GET /knowledge_bases/stats` 返回每个知识库的文档数与实体数。
+  `GET /knowledge_bases/stats` returns per-base document and entity counts.
+
+- 查询最小长度现在由服务端与 UI 一致执行，包括中文等 CJK 文本。
+  The query minimum is now enforced identically by the server and the UI,
   including CJK text.
 
-### Changed
+### Changed / 变更
 
-- Document upload reports `already_processed` and `processing` per file
+- 文档上传按文件返回 `already_processed` 和 `processing`，不再让整批失败。
+  Document upload reports `already_processed` and `processing` per file
   instead of failing the batch.
-- Reasoning-model output has its inline trace stripped on every path that
+
+- 推理模型的输出在所有读取路径上都会剥离内联思维链。
+  Reasoning-model output has its inline trace stripped on every path that
   reads a model response.
-- A busy graph write answers 503 (retryable) rather than 500.
-- Insert and update endpoints refuse to overwrite a document while the
+
+- 图谱写入繁忙时返回 503（可重试）而非 500。
+  A busy graph write answers 503 (retryable) rather than 500.
+
+- 录入/更新接口在 ingestion 流水线忙碌时拒绝覆盖文档，不再"报告成功但
+  丢失写入"。
+  Insert and update endpoints refuse to overwrite a document while the
   ingestion pipeline is busy, instead of reporting success and losing the
   write.
-- A query that races a knowledge-base deletion answers 409 instead of 500.
 
-### Fixed
+- 与知识库删除竞态的查询返回 409 而非 500。
+  A query that races a knowledge-base deletion answers 409 instead of 500.
 
-- Namespace storage failures during shutdown are surfaced instead of being
+### Fixed / 修复
+
+- 关闭时的命名空间存储故障会被上报而非吞掉——此前会留下不一致的向量库。
+  Namespace storage failures during shutdown are surfaced instead of being
   swallowed, which previously left the vector store inconsistent.
-- A deleted document's chunks no longer survive on the graph.
-- Document ids resolve through `get_doc_id_by_file_path` so a renamed file
+
+- 文档删除后其文本块不再残留在图谱上。
+  A deleted document's chunks no longer survive on the graph.
+
+- 文档 ID 通过 `get_doc_id_by_file_path` 解析，文件改名后仍保留历史。
+  Document ids resolve through `get_doc_id_by_file_path` so a renamed file
   keeps its history.
-- The chunker never splits a drawing or equation away from its description,
+
+- 分块器不再把图或公式与其说明文字拆开，保证字符完整，并拒绝退化的块尺寸。
+  The chunker never splits a drawing or equation away from its description,
   keeps characters whole, and refuses degenerate chunk sizes.
-- The single-writer gate waits for an in-progress ingestion rather than
+
+- 单写入闸门会等待进行中的 ingestion，而不是丢弃请求。
+  The single-writer gate waits for an in-progress ingestion rather than
   dropping the request.
-- Storage commits survive a write that does not land, and the document status
+
+- 存储提交能挺过未落盘的写入；文档状态最后提交，避免崩溃时把文档记成已完成
+  但数据还不存在。
+  Storage commits survive a write that does not land, and the document status
   is committed last so a crash cannot record a document as done before its
   data exists.
-- Path and file handling hardened, including Windows-invalid workspace names.
-- WebUI: a dialog's scroll lock can no longer freeze the whole page; clicking
+
+- 路径与文件处理加固，包括 Windows 非法的工作区名称。
+  Path and file handling hardened, including Windows-invalid workspace names.
+
+- WebUI：对话框的滚动锁不再冻结整个页面；点击图谱节点不再导致应用空白；
+  图谱刷新不再覆盖进行中的编辑；拒绝实体与自身建立关系。
+  WebUI: a dialog's scroll lock can no longer freeze the whole page; clicking
   a graph node no longer blanks the application; a graph refresh no longer
   overwrites an in-progress edit; a relationship between an entity and itself
   is refused.
-- WebUI: the shared `Input` component regained its `w-full` base class (a
+
+- WebUI：共享 `Input` 组件补回 `w-full` 基类（缺失的 shadcn 基类让输入框退化
+  成浏览器默认的约 20 字符宽）、`CardTitle` 补回标题字号层级、文档表格不再
+  撑破容器。
+  WebUI: the shared `Input` component regained its `w-full` base class (a
   missing shadcn base left fields at the browser's ~20-character default),
   `CardTitle` regained its heading scale, and the document table no longer
   grows past its container.
-- WebUI: the login page reports what it actually wants — an API key in key
+
+- WebUI：登录页如实说明需要什么——Key 模式要 API Key，账号模式要账号密码；
+  不再把提交按钮写成"保存"，也不再拿白名单内的 `/health` 探测 Key（该端点
+  对任何 Key 都返回 200）。
+  WebUI: the login page reports what it actually wants — an API key in key
   mode, credentials in account mode — instead of labelling the submit button
   "Save" and probing the whitelisted `/health` endpoint, which accepted any
   key.
-- Eleven locale files were missing keys, including `retrieval.hitChunks`,
+
+- 十一个语言文件缺键，包括连英文都缺的 `retrieval.hitChunks`。现在有测试
+  逐语言与英文比对。
+  Eleven locale files were missing keys, including `retrieval.hitChunks`,
   which was absent from English as well. A test now compares every locale
   against English.
 
-### Security
+### Security / 安全
 
-- A guest token no longer stands in for the API key. `/auth-status` mints one
+- 访客令牌不再能替代 API Key。`/auth-status` 会向任何请求者签发访客令牌，
+  因此在 API Key 模式下它现在会落到 Key 校验；账号模式下仍然直接拒绝。
+  A guest token no longer stands in for the API key. `/auth-status` mints one
   for anyone who asks, so in API-key mode it now falls through to key
   validation; account mode still refuses it outright.
-- `/auth-status` reports `api_key_required`, so the WebUI asks for the key
+
+- `/auth-status` 上报 `api_key_required`，WebUI 据此索要 Key，而不是以访客
+  身份登录后被每个请求拒绝。
+  `/auth-status` reports `api_key_required`, so the WebUI asks for the key
   instead of signing in as a guest that every request rejects.
-- Deleting a knowledge base that does not exist answers 404 instead of
+
+- 删除不存在的知识库返回 404，而不是"删除成功"。
+  Deleting a knowledge base that does not exist answers 404 instead of
   "deleted successfully".
-- A failed query reports its real reason instead of an empty "Query failed:",
+
+- 查询失败会报告真实原因而非空的 "Query failed:"，被跳过的未知知识库 ID
+  通过 metadata 返回。
+  A failed query reports its real reason instead of an empty "Query failed:",
   and skipped-but-unknown base ids are returned in metadata.
 
 ## [1.3.2] — 2026-11-18
