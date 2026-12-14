@@ -1257,7 +1257,10 @@ export const getAuthStatus = async (): Promise<AuthStatusResponse> => {
     });
 
     // Check if response is HTML (which indicates a redirect or wrong endpoint)
-    const contentType = response.headers['content-type'] || '';
+    // axios 1.22 types this index access as `string | number | true | string[]
+    // | AxiosHeaders`, so it needs narrowing before `includes`.
+    const rawContentType = response.headers['content-type']
+    const contentType = typeof rawContentType === 'string' ? rawContentType : ''
     if (contentType.includes('text/html')) {
       console.warn('Received HTML response instead of JSON for auth-status endpoint');
       return {
