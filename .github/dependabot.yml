@@ -1,13 +1,22 @@
 version: 2
 
+# Policy: Dependabot proposes patch and minor updates automatically. Major
+# versions are ignored here because they need a human decision and a manual
+# verification pass -- a grouped bump once proposed react-dropzone 14 -> 20,
+# TypeScript 5 -> 7 and @react-sigma 5 -> 6 at the same time, none of which
+# this project can absorb without dedicated testing. Ask for a major bump by
+# editing the ignore list, or open the upgrade by hand.
+
 updates:
   # Python dependencies (pyproject.toml + uv.lock)
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 10
+      interval: "monthly"
+    open-pull-requests-limit: 3
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       # Core runtime libs that move together without behavior surprises
       python-runtime:
@@ -31,9 +40,11 @@ updates:
   - package-ecosystem: "bun"
     directory: "/lightrag_webui"
     schedule:
-      interval: "weekly"
-      day: "monday"
-    open-pull-requests-limit: 10
+      interval: "monthly"
+    open-pull-requests-limit: 3
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       react:
         patterns:
@@ -77,12 +88,14 @@ updates:
           - "tailwindcss"
           - "@tailwindcss/*"
 
-  # GitHub Actions workflows
+  # GitHub Actions workflows. Major bumps are fine here: the action version
+  # tracks its own major, and the pin is a tag, so a v6 -> v7 move is the
+  # normal way to take an update (verified when the whole set moved to v7).
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "monthly"
+    open-pull-requests-limit: 3
     groups:
       github-actions:
         patterns:
