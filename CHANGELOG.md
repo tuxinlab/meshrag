@@ -4,6 +4,65 @@ All notable changes to MeshRAG are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.4.2] — 2026-12-14
+
+依赖与 CI 维护发布：清理积压的前端依赖，收紧 Dependabot 策略，无功能变更。
+
+Dependency and CI maintenance release: catches up the frontend dependency
+backlog and tightens the Dependabot policy. No functional changes.
+
+### Changed / 变更
+
+- **前端依赖批次升级**：React 19.3.1、8 个 Radix 组件、axios 1.22.0、
+  react-i18next 18.0.3、react-number-format 5.4.5、
+  react-syntax-highlighter 16.1.2、prettier-plugin-tailwindcss 0.8.1。
+  **Frontend dependency batch**: React 19.3.1, eight Radix packages, axios
+  1.22.0, react-i18next 18.0.3, react-number-format 5.4.5,
+  react-syntax-highlighter 16.1.2, prettier-plugin-tailwindcss 0.8.1.
+
+- **`anthropic` 版本上限放宽**到 `<3.0.0`（已验证客户端构造与
+  `messages.create` 签名的兼容性）。
+  Widened the `anthropic` cap to `<3.0.0`, after verifying client
+  construction and the `messages.create` signature.
+
+- **GitHub Actions 升级**到 checkout@v7、setup-python@v7、cache@v6、
+  stale@v11。
+  GitHub Actions moved to checkout@v7, setup-python@v7, cache@v6, stale@v11.
+
+- **Dependabot 策略收紧**：调度从每周改为每月、并发上限 10 → 3、
+  pip/bun 的 major 版本更新改为忽略（Actions 保留，因为 action 的 major
+  tag 就是它的正常升级路径）。补丁与次版本仍会自动提议。
+  **Dependabot policy tightened**: monthly instead of weekly, concurrency
+  cap 10 → 3, and semver-major updates ignored for pip/bun (kept for Actions,
+  where a major tag is the normal upgrade path). Patch and minor updates are
+  still proposed automatically.
+
+### Fixed / 修复
+
+- **axios 1.22 类型回归**：其 header 索引访问类型改为
+  `string | number | true | string[] | AxiosHeaders`，导致
+  `getAuthStatus` 里的 `.includes('text/html')` 编译失败。现已先窄化为
+  `string`。
+  **axios 1.22 type regression**: its header index access is typed as
+  `string | number | true | string[] | AxiosHeaders`, which broke the
+  `.includes('text/html')` check in `getAuthStatus`. The value is narrowed to
+  a string first.
+
+### Closed without change / 已评估但不采纳
+
+以下 Dependabot 提议经评估后关闭，各自需要独立的迁移与验证：
+
+The following Dependabot proposals were reviewed and closed; each needs its
+own migration and verification pass:
+
+- `@react-sigma/*` 5 → 6（图谱无自动化覆盖）· graph viewer has no automated
+  coverage
+- `react-dropzone` 14 → 20（跨六个大版本）· six major versions
+- `typescript` 5.9 → 7.0（移除本项目使用的 `baseUrl`）· drops `baseUrl`
+- `openai` 3.x（切换到 HTTPX2，而本仓库为 SDK 构造 `httpx.AsyncClient`）·
+  switches to HTTPX2 while this repo builds an `httpx.AsyncClient`
+- `pypdf` `<7` → `<8`（代码中明确标注推迟）· the code defers v7 explicitly
+
 ## [1.4.1] — 2026-12-11
 
 打包修正：`defusedxml` 在 1.4.0 中被放进了核心依赖，而它只被 API 层的文档
