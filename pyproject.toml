@@ -95,7 +95,7 @@ api = [
     # Document processing dependencies (required for API document upload functionality)
     "openpyxl>=3.0.0,<4.0.0",      # XLSX processing
     "pycryptodome>=3.0.0,<4.0.0",  # PDF encryption support
-    "pypdf>=6.21.4,<7",             # PDF processing (6.21.4 patches the GHSA PDF-parsing series; v7 deferred)
+    "pypdf>=6.21.4,<8",             # PDF processing (6.21.4 patches the GHSA PDF-parsing series; v7 deferred)
     "python-docx>=0.8.11,<2.0.0",  # DOCX processing
     "python-pptx>=0.6.21,<2.0.0",  # PPTX processing
     # The native DOCX/ODF parser and the markdown XML path read OOXML through
